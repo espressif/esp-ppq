@@ -1,4 +1,4 @@
-from typing import Iterable, List, Set
+from typing import Iterable, List, Optional, Set
 
 import torch
 
@@ -502,6 +502,8 @@ class QuantAlignmentPass(QuantizationOptimizationPass):
         logical_elementwise_alignment: str = 'Align to Large',
         force_overlap: bool = False,
         rnn_alignment: str = 'RNN Align to First',
+        force_output_alignment_ops: Optional[Set[str]] = None,
+        force_output_alignment_reason: Optional[str] = None,
     ) -> None:
         self.pooling_alignment = pooling_alignment
         self.elementwise_alignment = elementwise_alignment
@@ -510,6 +512,10 @@ class QuantAlignmentPass(QuantizationOptimizationPass):
         self.logical_elementwise_alignment = logical_elementwise_alignment
         self.force_overlap = force_overlap
         self.rnn_alignment = rnn_alignment
+        self.force_output_alignment_ops: Set[str] = (
+            set(force_output_alignment_ops) if force_output_alignment_ops else set()
+        )
+        self.force_output_alignment_reason = force_output_alignment_reason
         assert self.elementwise_alignment in {'Align to Large', 'Align to Output', 'None'}, (
             'Elementwise Alignment can only be (None), (Align to Large) or (Align to Output)'
         )
@@ -600,9 +606,9 @@ class QuantAlignmentPass(QuantizationOptimizationPass):
         master_config.offset = torch.tensor(offset, dtype=torch.float32, device=device)
 
         for slave_config in op.config.input_quantization_config[1:]:
-            if config.state in {QuantizationStates.FP32, QuantizationStates.SOI}:
+            if slave_config.state in {QuantizationStates.FP32, QuantizationStates.SOI}:
                 continue
-            if config.policy.has_property(QuantizationProperty.FLOATING):
+            if slave_config.policy.has_property(QuantizationProperty.FLOATING):
                 continue
             slave_config.master_by = master_config
         return master_config
@@ -623,12 +629,22 @@ class QuantAlignmentPass(QuantizationOptimizationPass):
         return master_config
 
     def optimize(self, graph: BaseGraph, **kwargs) -> None:
+        forced_aligned_ops: List[Operation] = []
         for operation in graph.operations.values():
             if not isinstance(operation, QuantableOperation):
                 continue
 
             master_config = None
-            if operation.type in TYPES_FOR_ALIGNMENT['Elementwise']:
+            if operation.type in self.force_output_alignment_ops:
+                out_cfgs = operation.config.output_quantization_config
+                if (
+                    out_cfgs
+                    and out_cfgs[0].state not in {QuantizationStates.FP32, QuantizationStates.SOI}
+                    and not out_cfgs[0].policy.has_property(QuantizationProperty.FLOATING)
+                ):
+                    master_config = self.align_to_output(operation)
+                    forced_aligned_ops.append(operation)
+            elif operation.type in TYPES_FOR_ALIGNMENT['Elementwise']:
                 if self.elementwise_alignment == 'None':
                     continue
                 if self.elementwise_alignment == 'Align to Large':
@@ -697,6 +713,17 @@ class QuantAlignmentPass(QuantizationOptimizationPass):
                     for cfg, var in zip(up_op.config.output_quantization_config, up_op.outputs):
                         if operation in var.dest_ops:
                             cfg.master_by = master_config
+
+        if forced_aligned_ops:
+            reason = self.force_output_alignment_reason
+            if reason is None and self.elementwise_alignment == 'None':
+                reason = "align_elementwise_to='None'"
+            if reason is not None:
+                op_types = ', '.join(sorted({op.type for op in forced_aligned_ops}))
+                ppq_warning(
+                    f'Applied Align to Output to {len(forced_aligned_ops)} op(s) ({op_types}) '
+                    f'required by target despite {reason}.'
+                )
 
 
 class SwishFusionPass(QuantizationOptimizationPass):

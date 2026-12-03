@@ -115,10 +115,38 @@ class BypassPassiveLayoutPattern(OperationExporter):
 
 class BypassAddLikePattern(OperationExporter):
     """
-    Add,Mul,Sub,Div:
+    Layout propagation for elementwise binary/variadic ops in ``ADD_LIKE_OP_SET``
+    (Add, Sub, Mul, Div, Max, Min, And, Or, Xor, Equal, Greater, Less,
+    GreaterOrEqual, LessOrEqual, Pow, Mod).
 
-    two input and one output,
+    - Supports 1..N inputs (including variadic Max/Min).
+    - All non-parameter inputs must share the output rank; otherwise fall back
+      to ``restore_origin_shape`` (broadcasting across different ranks).
+    - Chooses a shared target layout (preferring NHWC over non-identity over
+      identity) across activation inputs and inserts Transpose only on inputs
+      whose layout differs.
+    - Parameter inputs are compatible with a non-identity target layout only
+      when they are scalar (layout-agnostic); multi-element constants (e.g.
+      per-channel ``[1, C, 1, 1]``) fall back to ``restore_origin_shape``
+      because elementwise parameters are not transposed during export.
     """
+
+    @staticmethod
+    def _is_scalar_parameter(var: Variable) -> bool:
+        val = var.value
+        if val is not None:
+            if isinstance(val, torch.Tensor):
+                return val.numel() == 1
+            if isinstance(val, np.ndarray):
+                return val.size == 1
+            return np.asarray(val).size == 1
+        if var.shape is not None:
+            return all(dim == 1 for dim in var.shape)
+        return False
+
+    @classmethod
+    def _is_param_layout_compatible(cls, param: Variable, output: Variable, target_perm: List[int]) -> bool:
+        return target_perm == get_default_perm(output) or cls._is_scalar_parameter(param)
 
     @staticmethod
     def _choose_target_perm(perm1, perm2, ndim):
@@ -149,55 +177,50 @@ class BypassAddLikePattern(OperationExporter):
 
     def export(self, op: Operation, graph: BaseGraph, **kwargs) -> Operation:
         if op.type in ADD_LIKE_OP_SET:
+            if not op.inputs:
+                return restore_origin_shape(op, graph)
+
             info = ExporterPatternInfo()
-            input1 = op.inputs[0]
-            input2 = op.inputs[1]
             output = op.outputs[0]
-            input1_perm = info.get_var_permute(input1.name)
-            input2_perm = info.get_var_permute(input2.name)
+            out_ndim = len(output.shape)
 
-            # Normalize None perms to default identity before comparison
-            if not input1.is_parameter and input1_perm is None:
-                input1_perm = get_default_perm(input1)
-                info.add_var_permute(input1.name, input1_perm)
-            if not input2.is_parameter and input2_perm is None:
-                input2_perm = get_default_perm(input2)
-                info.add_var_permute(input2.name, input2_perm)
+            act_inputs: List[Variable] = []
+            act_perms: List[List[int]] = []
+            param_inputs: List[Variable] = []
 
-            if not input1.is_parameter and not input2.is_parameter:
-                if input1_perm == input2_perm:
-                    info.add_var_permute(output.name, input1_perm)
+            for inp in op.inputs:
+                if inp.is_parameter:
+                    param_inputs.append(inp)
                 else:
-                    # When inputs have different ranks (broadcasting),
-                    # fall back to restoring original shapes since a
-                    # transpose cannot bridge different numbers of dimensions.
-                    if len(input1_perm) != len(input2_perm):
-                        return restore_origin_shape(op, graph)
+                    perm = info.get_var_permute(inp.name)
+                    if perm is None:
+                        perm = get_default_perm(inp)
+                        info.add_var_permute(inp.name, perm)
+                    act_inputs.append(inp)
+                    act_perms.append(perm)
 
-                    target_perm = self._choose_target_perm(input1_perm, input2_perm, len(output.shape))
-                    if input1_perm != target_perm:
-                        inverse_perm = get_inverse_transpose(input1_perm)
-                        new_perm = transpose_shape(inverse_perm, target_perm)
-                        insert_transpose_node(graph, input1, op, new_perm)
-                    if input2_perm != target_perm:
-                        inverse_perm = get_inverse_transpose(input2_perm)
-                        new_perm = transpose_shape(inverse_perm, target_perm)
-                        insert_transpose_node(graph, input2, op, new_perm)
-                    info.add_var_permute(output.name, target_perm)
-            elif input2.is_parameter:
-                # Output inherits the non-parameter input's perm; the parameter is
-                # layout-agnostic. But when the parameter broadcasts the result to a
-                # higher rank than the activation input, the activation's perm no longer
-                # describes the output, so fall back to the original layout.
-                if input1_perm is not None and len(input1_perm) == len(output.shape):
-                    info.add_var_permute(output.name, input1_perm)
-                else:
-                    return restore_origin_shape(op, graph)
-            elif input1.is_parameter:
-                if input2_perm is not None and len(input2_perm) == len(output.shape):
-                    info.add_var_permute(output.name, input2_perm)
-                else:
-                    return restore_origin_shape(op, graph)
+            if not act_inputs:
+                return restore_origin_shape(op, graph)
+
+            # All activation inputs must match the output rank so a permute can
+            # align them without bridging different numbers of dimensions.
+            if any(len(perm) != out_ndim for perm in act_perms):
+                return restore_origin_shape(op, graph)
+
+            target_perm = act_perms[0]
+            for perm in act_perms[1:]:
+                target_perm = self._choose_target_perm(target_perm, perm, out_ndim)
+
+            if any(not self._is_param_layout_compatible(param, output, target_perm) for param in param_inputs):
+                return restore_origin_shape(op, graph)
+
+            for inp, perm in zip(act_inputs, act_perms):
+                if perm != target_perm:
+                    inverse_perm = get_inverse_transpose(perm)
+                    new_perm = transpose_shape(inverse_perm, target_perm)
+                    insert_transpose_node(graph, inp, op, new_perm)
+
+            info.add_var_permute(output.name, target_perm)
 
         return op
 

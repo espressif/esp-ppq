@@ -948,6 +948,20 @@ def And_forward(op: Operation, values: List[torch.Tensor], ctx: TorchBackendCont
     return a & b
 
 
+def Or_forward(op: Operation, values: List[torch.Tensor], ctx: TorchBackendContext = None, **kwargs) -> torch.Tensor:
+    ASSERT_NUM_OF_INPUT(op=op, values=values, min_num_of_input=2, max_num_of_input=2)
+    values = VALUE_TO_EXECUTING_DEVICE(op=op, ctx=ctx, values=values)
+    a, b = values
+    return a | b
+
+
+def Xor_forward(op: Operation, values: List[torch.Tensor], ctx: TorchBackendContext = None, **kwargs) -> torch.Tensor:
+    ASSERT_NUM_OF_INPUT(op=op, values=values, min_num_of_input=2, max_num_of_input=2)
+    values = VALUE_TO_EXECUTING_DEVICE(op=op, ctx=ctx, values=values)
+    a, b = values
+    return a ^ b
+
+
 def Eltwise_forward(
     op: Operation, values: List[torch.Tensor], ctx: TorchBackendContext = None, **kwargs
 ) -> torch.Tensor:
@@ -978,9 +992,13 @@ def Eltwise_forward(
             else:
                 output = torch.div(*values)
     elif op.type == 'Max':
-        output = torch.max(*values)
+        output = values[0]
+        for v in values[1:]:
+            output = torch.maximum(output, v)
     elif op.type == 'Min':
-        output = torch.min(*values)
+        output = values[0]
+        for v in values[1:]:
+            output = torch.minimum(output, v)
     else:
         logger.warning('Not Eltwise op, return input as output')
         output = values
@@ -4968,6 +4986,7 @@ DEFAULT_BACKEND_TABLE = {
     'NonMaxSuppression': _NMS_forward,
     'NonZero': NonZero_forward,
     'Not': Not_forward,
+    'Or': Or_forward,
     'Pad': Pad_forward,
     'PPQBiasFusedMatMul': PPQBiasFusedMatMul_forward,
     'PRelu': PRelu_forward,
@@ -5004,6 +5023,7 @@ DEFAULT_BACKEND_TABLE = {
     'Transpose': Transpose_forward,
     'Unsqueeze': Unsqueeze_forward,
     'Where': Where_forward,
+    'Xor': Xor_forward,
     'Sqrt': Sqrt_forward,
     'Log': Log_forward,
     'Floor': Floor_forward,

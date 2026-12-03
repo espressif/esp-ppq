@@ -471,6 +471,18 @@ class EspdlExporter(GraphExporter):
                             "operator will cause an exception. Please adjust the model to ensure "
                             "that (output_exponent - input0_exponent - input1_exponent) >= 0."
                         )
+            elif op.type in ["Max", "Min"]:
+                output_exponent = info.get_var_exponents(op.outputs[0].name)
+                if output_exponent:
+                    for inp in op.inputs:
+                        inp_exponent = info.get_var_exponents(inp.name)
+                        if not inp_exponent or len(output_exponent) != 1 or inp_exponent != output_exponent:
+                            raise ValueError(
+                                f"Quantized {op.name}(type: {op.type}) requires matching per-tensor exponents "
+                                f"across all inputs and output (input {inp.name}: {inp_exponent}, "
+                                f"output {op.outputs[0].name}: {output_exponent}). "
+                                "Ensure all inputs are quantized and aligned to output."
+                            )
 
         return graph
 

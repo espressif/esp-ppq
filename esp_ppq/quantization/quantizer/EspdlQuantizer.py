@@ -22,7 +22,10 @@ from esp_ppq.IR import BaseGraph, Operation
 from esp_ppq.IR.quantize import QuantableOperation
 from esp_ppq.quantization.optim import (
     EspdlLUTFusionPass,
+    QuantAlignmentPass,
+    QuantConfigModifyPass,
     QuantizationOptimizationPipeline,
+    RuntimeCalibrationPass,
 )
 from esp_ppq.quantization.optim.espdl_attention import (
     _NONFINITE_MASK_ADD_KEY,
@@ -313,12 +316,39 @@ class BaseEspdlQuantizer(BaseQuantizer):
             tqc.detail[OBSERVER_KL_HIST_BINS_MANUL_OVERRIDE] = _kl_hist_bins(bits)
 
     def build_quant_pipeline(self, setting: QuantizationSetting) -> QuantizationOptimizationPipeline:
-        """Append the LUT fusion pass when ``setting.lut_optimization`` is on.
+        """Build the ESP-DL quantization pipeline.
 
-        The pass fuses only its target ops, and only when that op's input and
-        output are 16-bit on an ESP-DL quantized platform.
+        - Ensures quantized ``Max``/``Min`` always align all inputs to the output
+          scale (ESP-DL compares integer codes directly and requires matching
+          per-tensor exponents), even when ``align_elementwise_to`` is
+          ``'Align to Large'``/``'None'`` or fusion alignment is disabled.
+        - Appends the LUT fusion pass when ``setting.lut_optimization`` is on.
         """
         pipeline = super().build_quant_pipeline(setting)
+
+        # ESP-DL quantized Max/Min require matching per-tensor input/output exponents.
+        forced_ops = {"Max", "Min"}
+        alignment_passes = [p for p in pipeline._pipeline if isinstance(p, QuantAlignmentPass)]
+        if alignment_passes:
+            for alignment_pass in alignment_passes:
+                alignment_pass.force_output_alignment_ops.update(forced_ops)
+        elif setting.quantize_activation:
+            reason = "fusion=False" if not setting.fusion else "align_quantization=False"
+            minmax_align = QuantAlignmentPass(
+                elementwise_alignment="None",
+                concat_alignment="None",
+                pooling_alignment="None",
+                resize_alignment="None",
+                logical_elementwise_alignment="None",
+                rnn_alignment="None",
+                force_output_alignment_ops=forced_ops,
+                force_output_alignment_reason=reason,
+            )
+            insert_idx = len(pipeline._pipeline)
+            for idx, optim_pass in enumerate(pipeline._pipeline):
+                if isinstance(optim_pass, (RuntimeCalibrationPass, QuantConfigModifyPass)):
+                    insert_idx = idx + 1
+            pipeline._pipeline.insert(insert_idx, minmax_align)
 
         if setting.lut_optimization:
             lut_setting = setting.lut_optimization_setting
@@ -396,8 +426,10 @@ class BaseEspdlQuantizer(BaseQuantizer):
             "Mul",
             "Add",
             "Max",
+            "Min",
             "Sub",
             "Div",
+            "Pow",
             "Neg",
             "Reshape",
             "LeakyRelu",

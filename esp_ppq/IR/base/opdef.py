@@ -854,6 +854,17 @@ def Where_Socket(op: OperationBase) -> OpSocket:
     return OpSocket(op=op, in_plat=in_plat[: op.num_of_input], links=[VLink(in_idx=0, out_idx=0)])
 
 
+def BoolLogical_Socket(op: OperationBase) -> OpSocket:
+    """
+    ONNX boolean logical ops (And, Or, Xor) take BOOL inputs and produce BOOL output.
+    Neither inputs nor output should be quantized.
+    """
+    CHECK_OPSET(op=op, min_version_supported=1, max_version_supported=16)
+    in_plat = [TargetPlatform.FP32, TargetPlatform.FP32]
+    out_plat = [TargetPlatform.FP32]
+    return OpSocket(op=op, in_plat=in_plat[: op.num_of_input], out_plat=out_plat, links=[])
+
+
 def Logical_Socket(op: OperationBase) -> OpSocket:
     """
     From Opset 1 - 16:
@@ -1021,9 +1032,9 @@ DEFAULT_SOCKET_TABLE = {
     'Reciprocal': DEFAULT_SOCKET_CREATOR,
     'GreaterOrEqual': Logical_Socket,
     'LessOrEqual': Logical_Socket,
-    'Xor': Logical_Socket,
-    'Or': Logical_Socket,
-    'And': Logical_Socket,
+    'Xor': BoolLogical_Socket,
+    'Or': BoolLogical_Socket,
+    'And': BoolLogical_Socket,
     'Erf': DEFAULT_SOCKET_CREATOR,
     'ReverseSequence': ReverseSequence_Socket,
     'Swish': DEFAULT_SOCKET_CREATOR,
