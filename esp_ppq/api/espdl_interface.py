@@ -20,6 +20,7 @@ import esp_ppq.lib as PFL
 from esp_ppq.api.interface import load_onnx_graph, quantize_onnx_model
 from esp_ppq.api.setting import QuantizationSetting, QuantizationSettingFactory
 from esp_ppq.core import (
+    DataType,
     QuantizationVisibility,
     TargetPlatform,
     empty_ppq_cache,
@@ -191,11 +192,64 @@ def insert_streaming_cache_on_var(
     return {var_name: attributes}
 
 
-def get_random_inputs(input_shape: List[Any], dtype=torch.float32, device="cpu") -> List[Any]:
+def _infer_onnx_input_dtypes(model: onnx.ModelProto, input_names: Optional[List[str]] = None) -> List[torch.dtype]:
+    """Return the torch.dtype for each non-initializer graph input in ONNX.
+
+    With ``input_names``, return one dtype per requested name in that order
+    (falling back to ``torch.float32`` if a name is not declared as a
+    non-initializer graph input), so callers line up with ``BaseGraph.inputs``.
+    """
+    initializer_names = {init.name for init in model.graph.initializer}
+    declared = []  # (name, torch dtype), in model.graph.input order
+    for inp in model.graph.input:
+        if inp.name in initializer_names:
+            continue
+        elem_type = inp.type.tensor_type.elem_type
+        if elem_type:
+            try:
+                dtype = DataType.to_torch(DataType(elem_type))
+            except (ValueError, KeyError):
+                dtype = torch.float32
+        else:
+            dtype = torch.float32
+        declared.append((inp.name, dtype))
+
+    if input_names is None:
+        return [dtype for _, dtype in declared]
+    dtype_by_name = dict(declared)
+    return [dtype_by_name.get(name, torch.float32) for name in input_names]
+
+
+def _normalize_input_dtypes(dtype: Union[torch.dtype, List[torch.dtype], None], count: int) -> List[torch.dtype]:
+    if dtype is None:
+        return [torch.float32] * count
+    if isinstance(dtype, (list, tuple)):
+        if len(dtype) == count:
+            return list(dtype)
+        if len(dtype) == 1:
+            return [dtype[0]] * count
+        raise ValueError(f"Expected 1 or {count} input dtypes, got {len(dtype)}")
+    return [dtype] * count
+
+
+def _make_random_tensor(shape: List[int], dtype: torch.dtype, device: str) -> torch.Tensor:
+    if dtype == torch.bool:
+        return torch.randint(0, 2, size=shape, device=device, dtype=torch.bool)
+    if dtype.is_floating_point:
+        return torch.randn(size=shape, device=device, dtype=dtype)
+    return torch.randint(0, 8, size=shape, device=device, dtype=dtype)
+
+
+def get_random_inputs(
+    input_shape: List[Any],
+    dtype: Union[torch.dtype, List[torch.dtype]] = torch.float32,
+    device: str = "cpu",
+) -> List[Any]:
     if not isinstance(input_shape[0], list):
         input_shape = [input_shape]
 
-    inputs = [torch.randn(size=shape, device=device, dtype=dtype) for shape in input_shape]
+    dtypes = _normalize_input_dtypes(dtype, len(input_shape))
+    inputs = [_make_random_tensor(shape, dt, device) for shape, dt in zip(input_shape, dtypes)]
 
     return inputs
 
@@ -237,18 +291,24 @@ def generate_test_value(
     return {"inputs": test_inputs_value, "outputs": test_outputs_value}
 
 
-def collate_fn_template(batch: Union[torch.Tensor, List[torch.Tensor]], dtype=torch.float32, device="cpu"):
-    def _convert(tensor: torch.Tensor) -> torch.Tensor:
+def collate_fn_template(
+    batch: Union[torch.Tensor, List[torch.Tensor]],
+    dtype: Union[torch.dtype, List[torch.dtype]] = torch.float32,
+    device: str = "cpu",
+):
+    def _convert(tensor: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
         # A bool input is a condition (Where, logical ops). Casting it to float
         # makes torch.where reject the tensor during calibration.
         if tensor.dtype == torch.bool:
             return tensor.to(device)
-        return tensor.type(dtype).to(device)
+        return tensor.type(target_dtype).to(device)
 
     if isinstance(batch, list) and isinstance(batch[0], torch.Tensor):
-        return [_convert(x) for x in batch]
+        dtypes = _normalize_input_dtypes(dtype, len(batch))
+        return [_convert(x, dt) for x, dt in zip(batch, dtypes)]
     elif isinstance(batch, torch.Tensor):
-        return _convert(batch)
+        dt = _normalize_input_dtypes(dtype, 1)[0]
+        return _convert(batch, dt)
     else:
         logger.error("please provide a valid collate_fn.")
 
@@ -321,6 +381,7 @@ def espdl_quantize_onnx(
         model_sim, check = simplify(model)
         if check:
             onnx.save(model_sim, onnx_import_file)
+            model = model_sim
     except (RuntimeError, onnx.checker.ValidationError) as e:
         if "No Op registered for" in str(e):
             ppq_warning(f"ONNX simplifier skipped due to unregistered operator: {e}")
@@ -339,16 +400,25 @@ def espdl_quantize_onnx(
         raise TypeError("Quantization needs a valid calib_dataloader and calib_steps setting.")
     quant_type, num_of_bits = _resolve_quant_type_and_bits(quant_type, num_of_bits)
     target_platform = get_target_platform(target, quant_type, debug=debug, **kwargs)
-    input_dtype = torch.float32
+    input_dtypes = [torch.float32]
+    if not collate_fn or not inputs:
+        inferred_dtypes = _infer_onnx_input_dtypes(model)
+        if any(dtype is not torch.float32 for dtype in inferred_dtypes):
+            # The dtype list is consumed positionally, while ``BaseGraph.inputs`` can
+            # be a subset of declared ONNX inputs (unused inputs are dropped by the
+            # parser and ``format_graph`` deletes isolated ops together with their
+            # inputs). Align to the exact graph ``quantize_onnx_model`` will load.
+            graph_input_names = list(load_onnx_graph(onnx_import_file=onnx_import_file).inputs)
+            input_dtypes = _infer_onnx_input_dtypes(model, graph_input_names) or [torch.float32]
 
     if not collate_fn:
-        collate_fn = partial(collate_fn_template, dtype=input_dtype, device=device)
+        collate_fn = partial(collate_fn_template, dtype=input_dtypes, device=device)
 
     ppq_graph = None
     if inputs:
         dummy_inputs = inputs
     else:
-        dummy_inputs = get_random_inputs(input_shape, input_dtype, device)
+        dummy_inputs = get_random_inputs(input_shape, input_dtypes, device)
 
     if target_platform != TargetPlatform.FP32:
         if dispatching_override is not None or dispatching_method != "allin":
@@ -372,7 +442,7 @@ def espdl_quantize_onnx(
             calib_steps=calib_steps,
             input_shape=None,
             platform=target_platform,
-            input_dtype=input_dtype,
+            input_dtype=None,
             inputs=dummy_inputs,
             setting=setting,
             collate_fn=collate_fn,
@@ -458,6 +528,7 @@ def espdl_quantize_torch(
     streaming_custom_passes: Any = None,
     quant_type: Optional[str] = None,
     debug: bool = False,
+    input_dtype: Union[torch.dtype, List[torch.dtype]] = torch.float32,
     **kwargs: Any,
 ) -> BaseGraph:
     """Quantize torch model and return quantized ppq graph and executor .
@@ -504,19 +575,21 @@ def espdl_quantize_torch(
 
     base_file_name, _ = os.path.splitext(espdl_export_file)
     onnx_file_path = base_file_name + ".onnx"
+    export_dtypes = _normalize_input_dtypes(input_dtype, len(input_shape))
+    export_args = tuple(
+        [
+            torch.zeros(
+                size=shape,
+                device=device,
+                dtype=dt,
+            )
+            for shape, dt in zip(input_shape, export_dtypes)
+        ]
+    )
     if torch.__version__ >= "2.9.0":
         torch.onnx.export(
             model=model,
-            args=tuple(
-                [
-                    torch.zeros(
-                        size=shape,
-                        device=device,
-                        dtype=torch.float32,
-                    )
-                    for shape in input_shape
-                ]
-            ),
+            args=export_args,
             f=onnx_file_path,
             opset_version=opset_version,
             do_constant_folding=True,
@@ -525,16 +598,7 @@ def espdl_quantize_torch(
     else:
         torch.onnx.export(
             model=model,
-            args=tuple(
-                [
-                    torch.zeros(
-                        size=shape,
-                        device=device,
-                        dtype=torch.float32,
-                    )
-                    for shape in input_shape
-                ]
-            ),
+            args=export_args,
             f=onnx_file_path,
             opset_version=opset_version,
             do_constant_folding=True,

@@ -99,6 +99,8 @@ _W8A16_PLATFORMS = {
 _W8A16_OPS = {"Conv", "Gemm", "MatMul"}
 # Output stays FP32 on device, but S8/S16 kernel width follows quantized inputs.
 _KERNEL_WIDTH_FROM_INPUT_OPS = {"Softmax", "LogSoftmax"}
+# Boolean logical ops take BOOL inputs and produce BOOL output; neither side is quantized.
+_BOOL_LOGICAL_OPS = {"And", "Or", "Xor"}
 # RNN gates/cell states use LSTM_QUANT_BITS; keep INT8/INT16 activations on the main path.
 _LSTM_ACTIVATION_WIDTH_EXCEPTION_INPUTS = {3, 6}  # bias B, optional initial_c
 _GRU_ACTIVATION_WIDTH_EXCEPTION_INPUTS = {3}  # bias B
@@ -210,10 +212,13 @@ def _kernel_width_from_inputs(op: Operation, output_index: int = 0) -> bool:
     outputs as ``FP32``. ``Softmax`` and ``LogSoftmax`` keep a quantizable socket
     but the device kernel writes float; they are listed in
     ``_KERNEL_WIDTH_FROM_INPUT_OPS``. ``TopK`` values are not in that list: output
-    0 stays quantized and carries the kernel width.
+    0 stays quantized and carries the kernel width. ``And``, ``Or``, and ``Xor``
+    use ``BoolLogical_Socket`` (unquantized BOOL inputs and output) and stay F32.
     """
     if output_index == 0 and op.type in _KERNEL_WIDTH_FROM_INPUT_OPS:
         return True
+    if op.type in _BOOL_LOGICAL_OPS:
+        return False
     out_plat = op.socket.out_plat or []
     return output_index < len(out_plat) and out_plat[output_index] == TargetPlatform.FP32
 
@@ -334,7 +339,7 @@ def _layernorm_device_quant_type(op: Operation):
 class InsertQuantTypePattern(OperationExporter):
     def export(self, op: Operation, graph: BaseGraph, **kwargs) -> Operation:
         if (
-            op.type in {"Softmax", "LogSoftmax", "Attention"}
+            op.type in ({"Softmax", "LogSoftmax", "Attention"} | _BOOL_LOGICAL_OPS)
             and isinstance(op, QuantableOperation)
             and all(cfg.state == QuantizationStates.FP32 for cfg in op.input_quant_config + op.output_quant_config)
         ):

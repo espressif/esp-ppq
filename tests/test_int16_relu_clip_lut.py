@@ -890,7 +890,7 @@ def _two_activations(graph):
 
 @pytest.mark.parametrize(
     "op_type",
-    ["Equal", "Greater", "Less", "GreaterOrEqual", "LessOrEqual", "And", "Or", "Xor", "NonZero"],
+    ["Equal", "Greater", "Less", "GreaterOrEqual", "LessOrEqual", "NonZero"],
 )
 @pytest.mark.parametrize(
     ("platform", "expected_quant_type"),
@@ -908,6 +908,19 @@ def test_socket_fp32_output_uses_quantized_input_width(op_type, platform, expect
     assert op.attributes["quant_type"] == expected_quant_type
 
 
+@pytest.mark.parametrize("op_type", ["And", "Or", "Xor"])
+@pytest.mark.parametrize(
+    "platform",
+    [TargetPlatform.ESPDL_INT8, TargetPlatform.ESPDL_INT16],
+)
+def test_bool_logical_ops_export_f32_even_on_quantized_platform(op_type, platform):
+    graph, op = _quantize(op_type, platform, _two_activations, "y")
+    assert all(cfg.state == QuantizationStates.FP32 for cfg in op.input_quant_config + op.output_quant_config)
+
+    InsertQuantTypePattern().export(op, graph)
+    assert op.attributes["quant_type"] == EspQuantType.F32
+
+
 def test_greater_fp32_output_rejects_mixed_input_widths():
     graph, op = _quantize("Greater", TargetPlatform.ESPDL_INT8, _two_activations, "y")
     op.input_quant_config[1].num_of_bits = 16
@@ -918,23 +931,30 @@ def test_greater_fp32_output_rejects_mixed_input_widths():
 
 def test_every_socket_with_fp32_primary_output_selects_kernel_from_inputs():
     recognized = []
+    unquantized_bool = []
+    dummy_graph = BaseGraph(name="socket_probe")
+    dummy_in0 = dummy_graph.create_variable(name="in0", shape=[1])
+    dummy_in1 = dummy_graph.create_variable(name="in1", shape=[1])
     for op_type in sorted(DEFAULT_SOCKET_TABLE):
-        op = Operation(name=op_type, op_type=op_type, attributes={})
+        op = Operation(name=op_type, op_type=op_type, attributes={}, inputs=[dummy_in0, dummy_in1])
         out_plat = op.socket.out_plat or []
         if out_plat and out_plat[0] == TargetPlatform.FP32:
-            assert _kernel_width_from_inputs(op, 0), op_type
-            recognized.append(op_type)
+            in_plat = op.socket.in_plat or []
+            if in_plat and all(plat == TargetPlatform.FP32 for plat in in_plat):
+                assert not _kernel_width_from_inputs(op, 0), op_type
+                unquantized_bool.append(op_type)
+            else:
+                assert _kernel_width_from_inputs(op, 0), op_type
+                recognized.append(op_type)
     assert recognized == [
-        "And",
         "Equal",
         "Greater",
         "GreaterOrEqual",
         "Less",
         "LessOrEqual",
         "NonZero",
-        "Or",
-        "Xor",
     ]
+    assert unquantized_bool == ["And", "Or", "Xor"]
     topk = Operation(name="TopK", op_type="TopK", attributes={})
     assert topk.socket.out_plat[1] == TargetPlatform.FP32
     assert topk.socket.out_plat[0] != TargetPlatform.FP32
@@ -1511,3 +1531,568 @@ def test_clip_sim_matches_device_integer_kernel():
                     f"{platform.name} {name} max code delta {delta} exceeds {shift_tolerance}"
                 )
             assert math.isclose(float(op.input_quant_config[1].scale), float(op.input_quant_config[0].scale))
+
+
+@pytest.mark.parametrize("op_type", ["Max", "Min", "Mul"])
+def test_bypass_add_like_restores_layout_for_multi_element_parameter(op_type):
+    from esp_ppq.parser.espdl.espdl_typedef import ExporterPatternInfo
+    from esp_ppq.parser.espdl.layout_patterns import BypassAddLikePattern
+
+    info = ExporterPatternInfo()
+    info.reset()
+    graph = BaseGraph(name="bypass_param")
+    act = graph.create_variable(name="conv_out")
+    act.shape = [1, 4, 5, 5]
+    param = graph.create_variable(name="c", value=torch.ones(1, 4, 1, 1), is_parameter=True)
+    param.shape = [1, 4, 1, 1]
+    out = graph.create_variable(name="y")
+    out.shape = [1, 4, 5, 5]
+    op = graph.create_operation(
+        op_type=op_type, name="op0", platform=TargetPlatform.ESPDL_INT8, inputs=[act, param], outputs=[out]
+    )
+    info.add_var_permute("conv_out", [0, 2, 3, 1])
+
+    BypassAddLikePattern().export(op, graph)
+
+    # Multi-element parameter is not transposed, so activation must be restored to NCHW.
+    assert info.get_var_permute("y") == [0, 1, 2, 3]
+    assert any(node.type == "Transpose" for node in graph.operations.values())
+
+
+@pytest.mark.parametrize("op_type", ["Max", "Min"])
+def test_bypass_add_like_keeps_nhwc_for_scalar_parameter(op_type):
+    from esp_ppq.parser.espdl.espdl_typedef import ExporterPatternInfo
+    from esp_ppq.parser.espdl.layout_patterns import BypassAddLikePattern
+
+    info = ExporterPatternInfo()
+    info.reset()
+    graph = BaseGraph(name="bypass_param")
+    act = graph.create_variable(name="conv_out")
+    act.shape = [1, 4, 5, 5]
+    scalar = graph.create_variable(name="c", value=torch.tensor([0.5]), is_parameter=True)
+    scalar.shape = [1]
+    out = graph.create_variable(name="y")
+    out.shape = [1, 4, 5, 5]
+    op = graph.create_operation(
+        op_type=op_type, name="op0", platform=TargetPlatform.ESPDL_INT8, inputs=[act, scalar], outputs=[out]
+    )
+    info.add_var_permute("conv_out", [0, 2, 3, 1])
+
+    BypassAddLikePattern().export(op, graph)
+
+    # Scalar parameter is layout-agnostic and keeps NHWC without inserting Transpose.
+    assert info.get_var_permute("y") == [0, 2, 3, 1]
+    assert not any(node.type == "Transpose" for node in graph.operations.values())
+
+
+def test_infer_onnx_input_dtypes_fallback_for_unmodeled_elem_type():
+    import onnx
+    from onnx import TensorProto, helper
+
+    from esp_ppq.api.espdl_interface import _infer_onnx_input_dtypes
+
+    graph = helper.make_graph(
+        [],
+        "dtype_probe",
+        inputs=[
+            helper.make_tensor_value_info("b", TensorProto.BOOL, [1, 4]),
+            helper.make_tensor_value_info("s", TensorProto.STRING, [1]),
+            helper.make_tensor_value_info("bf16", TensorProto.BFLOAT16, [1, 4]),
+            helper.make_tensor_value_info("u16", TensorProto.UINT16, [1, 4]),
+            helper.make_tensor_value_info("f", TensorProto.FLOAT, [1, 4]),
+        ],
+        outputs=[],
+    )
+    model = helper.make_model(graph)
+    assert _infer_onnx_input_dtypes(model) == [
+        torch.bool,
+        torch.float32,
+        torch.float32,
+        torch.float32,
+        torch.float32,
+    ]
+
+
+def test_variadic_minmax_forward_and_align_to_large_slave_loop():
+    from esp_ppq.executor.op.torch.default import Eltwise_forward
+    from esp_ppq.quantization.optim.refine import QuantAlignmentPass
+
+    t0 = torch.tensor([-2.0, 5.0, 1.0])
+    t1 = torch.tensor([3.0, -1.0, 4.0])
+    t2 = torch.tensor([0.0, 2.0, 9.0])
+    op_max = Operation(name="max3", op_type="Max", attributes={})
+    op_min = Operation(name="min3", op_type="Min", attributes={})
+    assert torch.equal(Eltwise_forward(op_max, [t0]), t0)
+    assert torch.equal(Eltwise_forward(op_max, [t0, t1, t2]), torch.tensor([3.0, 5.0, 9.0]))
+    assert torch.equal(Eltwise_forward(op_min, [t0]), t0)
+    assert torch.equal(Eltwise_forward(op_min, [t0, t1, t2]), torch.tensor([-2.0, -1.0, 1.0]))
+
+    # align_to_large must inspect each slave_config independently (not the stale loop variable):
+    # cover both middle-input FP32 (must not bind) and last-input FP32 (must not skip earlier slaves).
+    for fp32_idx, aligned_idx in ((1, 2), (2, 1)):
+        graph = BaseGraph(name=f"align_slave_loop_{fp32_idx}")
+        v0 = graph.create_variable(name="v0", shape=[1, 4])
+        v1 = graph.create_variable(name="v1", shape=[1, 4])
+        v2 = graph.create_variable(name="v2", shape=[1, 4])
+        vo = graph.create_variable(name="vo", shape=[1, 4])
+        raw_op = graph.create_operation(
+            op_type="Max", name="max_align", platform=TargetPlatform.ESPDL_INT8, inputs=[v0, v1, v2], outputs=[vo]
+        )
+        q_op = QuantableOperation(
+            convert_from=raw_op,
+            quantize_config=EspdlQuantizer(graph).init_quantize_config(raw_op),
+            platform=TargetPlatform.ESPDL_INT8,
+        )
+        for idx, scale in enumerate((0.25, 0.5, 1.0)):
+            q_op.input_quant_config[idx].scale = torch.tensor(scale)
+            q_op.input_quant_config[idx].offset = torch.tensor(0.0)
+            q_op.input_quant_config[idx].state = QuantizationStates.ACTIVATED
+        q_op.input_quant_config[fp32_idx].state = QuantizationStates.FP32
+
+        master = QuantAlignmentPass().align_to_large(q_op)
+        assert master is q_op.input_quant_config[0]
+        assert q_op.input_quant_config[fp32_idx].master_by is q_op.input_quant_config[fp32_idx]
+        assert q_op.input_quant_config[aligned_idx].master_by is master
+
+
+def test_infer_onnx_input_dtypes_with_dead_inputs_and_quantize_onnx(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from esp_ppq.api.espdl_interface import _infer_onnx_input_dtypes, espdl_quantize_onnx
+
+    # Dead int64 input declared before the real float32 input (CB-03 regression).
+    x_info = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    dead_i64 = helper.make_tensor_value_info("dead_i64", TensorProto.INT64, [1, 4])
+    y_info = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    relu_node = helper.make_node("Relu", inputs=["x"], outputs=["y"], name="relu0")
+    model = helper.make_model(
+        helper.make_graph([relu_node], "dead_i64_graph", inputs=[dead_i64, x_info], outputs=[y_info]),
+        opset_imports=[helper.make_opsetid("", 13)],
+    )
+
+    assert _infer_onnx_input_dtypes(model) == [torch.int64, torch.float32]
+    assert _infer_onnx_input_dtypes(model, ["x"]) == [torch.float32]
+    assert _infer_onnx_input_dtypes(model, ["x", "undeclared"]) == [torch.float32, torch.float32]
+
+    onnx_path = tmp_path / "dead_i64.onnx"
+    onnx.save(model, str(onnx_path))
+    calib_data = [torch.randn(1, 4, dtype=torch.float32) for _ in range(2)]
+    q_graph = espdl_quantize_onnx(
+        onnx_import_file=str(onnx_path),
+        espdl_export_file=str(tmp_path / "dead_i64.espdl"),
+        calib_dataloader=calib_data,
+        calib_steps=2,
+        input_shape=[[1, 4]],
+        target="esp32p4",
+        quant_type="w8a8",
+        error_report=False,
+        skip_export=True,
+    )
+    assert list(q_graph.inputs.keys()) == ["x"]
+
+    # All-float32 graph with a dead float32 input must also succeed with strict O-05 validation.
+    dead_f32 = helper.make_tensor_value_info("dead_f32", TensorProto.FLOAT, [1, 4])
+    model_f32 = helper.make_model(
+        helper.make_graph([relu_node], "dead_f32_graph", inputs=[dead_f32, x_info], outputs=[y_info]),
+        opset_imports=[helper.make_opsetid("", 13)],
+    )
+    onnx_f32_path = tmp_path / "dead_f32.onnx"
+    onnx.save(model_f32, str(onnx_f32_path))
+    q_graph_f32 = espdl_quantize_onnx(
+        onnx_import_file=str(onnx_f32_path),
+        espdl_export_file=str(tmp_path / "dead_f32.espdl"),
+        calib_dataloader=calib_data,
+        calib_steps=2,
+        input_shape=[[1, 4]],
+        target="esp32p4",
+        quant_type="w8a8",
+        error_report=False,
+        skip_export=True,
+    )
+    assert list(q_graph_f32.inputs.keys()) == ["x"]
+
+
+def test_normalize_input_dtypes_and_collate_strict_length():
+    from esp_ppq.api.espdl_interface import _normalize_input_dtypes, collate_fn_template
+
+    assert _normalize_input_dtypes(None, 2) == [torch.float32, torch.float32]
+    assert _normalize_input_dtypes(torch.bool, 2) == [torch.bool, torch.bool]
+    assert _normalize_input_dtypes([torch.int64], 3) == [torch.int64, torch.int64, torch.int64]
+    assert _normalize_input_dtypes([torch.float32, torch.bool], 2) == [torch.float32, torch.bool]
+
+    for bad_dtypes, count in (([], 1), ([torch.float32, torch.bool], 3), ([torch.float32, torch.bool], 1)):
+        with pytest.raises(ValueError, match="Expected 1 or"):
+            _normalize_input_dtypes(bad_dtypes, count)
+
+    t = torch.ones(1, 4, dtype=torch.float32)
+    assert collate_fn_template(t, dtype=[torch.float32]).dtype == torch.float32
+    with pytest.raises(ValueError, match="Expected 1 or 1"):
+        collate_fn_template(t, dtype=[torch.float32, torch.bool])
+
+
+@pytest.mark.parametrize("op_type", ["Max", "Min"])
+def test_bypass_add_like_variadic_layout_propagation(op_type):
+    from esp_ppq.parser.espdl.espdl_typedef import ExporterPatternInfo
+    from esp_ppq.parser.espdl.layout_patterns import BypassAddLikePattern
+
+    # 1-input NHWC keeps NHWC with 0 Transposes.
+    info = ExporterPatternInfo()
+    info.reset()
+    g1 = BaseGraph(name="var1")
+    a0 = g1.create_variable(name="a0")
+    a0.shape = [1, 4, 5, 5]
+    y1 = g1.create_variable(name="y1")
+    y1.shape = [1, 4, 5, 5]
+    op1 = g1.create_operation(
+        op_type=op_type, name="op1", platform=TargetPlatform.ESPDL_INT8, inputs=[a0], outputs=[y1]
+    )
+    info.add_var_permute("a0", [0, 2, 3, 1])
+    BypassAddLikePattern().export(op1, g1)
+    assert info.get_var_permute("y1") == [0, 2, 3, 1]
+    assert sum(1 for n in g1.operations.values() if n.type == "Transpose") == 0
+
+    # 3-input all-NHWC keeps NHWC with 0 Transposes (O-04).
+    info.reset()
+    g3 = BaseGraph(name="var3_all_nhwc")
+    acts = []
+    for i in range(3):
+        v = g3.create_variable(name=f"x{i}")
+        v.shape = [1, 4, 5, 5]
+        info.add_var_permute(v.name, [0, 2, 3, 1])
+        acts.append(v)
+    y3 = g3.create_variable(name="y3")
+    y3.shape = [1, 4, 5, 5]
+    op3 = g3.create_operation(
+        op_type=op_type, name="op3", platform=TargetPlatform.ESPDL_INT8, inputs=acts, outputs=[y3]
+    )
+    BypassAddLikePattern().export(op3, g3)
+    assert info.get_var_permute("y3") == [0, 2, 3, 1]
+    assert sum(1 for n in g3.operations.values() if n.type == "Transpose") == 0
+
+    # 3-input mixed [NHWC, NCHW, NHWC] keeps NHWC and inserts exactly 1 Transpose on the NCHW input.
+    info.reset()
+    gm = BaseGraph(name="var3_mixed")
+    m0 = gm.create_variable(name="m0")
+    m1 = gm.create_variable(name="m1")
+    m2 = gm.create_variable(name="m2")
+    ym = gm.create_variable(name="ym")
+    for v in (m0, m1, m2, ym):
+        v.shape = [1, 4, 5, 5]
+    info.add_var_permute("m0", [0, 2, 3, 1])
+    info.add_var_permute("m1", [0, 1, 2, 3])
+    info.add_var_permute("m2", [0, 2, 3, 1])
+    opm = gm.create_operation(
+        op_type=op_type, name="opm", platform=TargetPlatform.ESPDL_INT8, inputs=[m0, m1, m2], outputs=[ym]
+    )
+    BypassAddLikePattern().export(opm, gm)
+    assert info.get_var_permute("ym") == [0, 2, 3, 1]
+    transposes = [n for n in gm.operations.values() if n.type == "Transpose"]
+    assert len(transposes) == 1
+    assert transposes[0].inputs[0].name == "m1"
+
+    # 3-input [NHWC, NHWC, scalar param] keeps NHWC with 0 Transposes.
+    info.reset()
+    gs = BaseGraph(name="var3_scalar_param")
+    s0 = gs.create_variable(name="s0")
+    s1 = gs.create_variable(name="s1")
+    ys = gs.create_variable(name="ys")
+    for v in (s0, s1, ys):
+        v.shape = [1, 4, 5, 5]
+    ps = gs.create_variable(name="ps", value=torch.tensor([0.5]), is_parameter=True)
+    ps.shape = [1]
+    info.add_var_permute("s0", [0, 2, 3, 1])
+    info.add_var_permute("s1", [0, 2, 3, 1])
+    ops = gs.create_operation(
+        op_type=op_type, name="ops", platform=TargetPlatform.ESPDL_INT8, inputs=[s0, s1, ps], outputs=[ys]
+    )
+    BypassAddLikePattern().export(ops, gs)
+    assert info.get_var_permute("ys") == [0, 2, 3, 1]
+    assert sum(1 for n in gs.operations.values() if n.type == "Transpose") == 0
+
+    # 3-input [NHWC, NHWC, multi-element param] must restore NCHW.
+    info.reset()
+    gp = BaseGraph(name="var3_multi_param")
+    p0 = gp.create_variable(name="p0")
+    p1 = gp.create_variable(name="p1")
+    yp = gp.create_variable(name="yp")
+    for v in (p0, p1, yp):
+        v.shape = [1, 4, 5, 5]
+    pm = gp.create_variable(name="pm", value=torch.ones(1, 4, 1, 1), is_parameter=True)
+    pm.shape = [1, 4, 1, 1]
+    info.add_var_permute("p0", [0, 2, 3, 1])
+    info.add_var_permute("p1", [0, 2, 3, 1])
+    opp = gp.create_operation(
+        op_type=op_type, name="opp", platform=TargetPlatform.ESPDL_INT8, inputs=[p0, p1, pm], outputs=[yp]
+    )
+    BypassAddLikePattern().export(opp, gp)
+    assert info.get_var_permute("yp") == [0, 1, 2, 3]
+    assert sum(1 for n in gp.operations.values() if n.type == "Transpose") == 2
+
+    # 3-input mismatched ranks restore NCHW.
+    info.reset()
+    gr = BaseGraph(name="var3_rank_mismatch")
+    r0 = gr.create_variable(name="r0")
+    r0.shape = [1, 4, 5, 5]
+    r1 = gr.create_variable(name="r1")
+    r1.shape = [5]
+    r2 = gr.create_variable(name="r2")
+    r2.shape = [1, 4, 5, 5]
+    yr = gr.create_variable(name="yr")
+    yr.shape = [1, 4, 5, 5]
+    info.add_var_permute("r0", [0, 2, 3, 1])
+    info.add_var_permute("r2", [0, 2, 3, 1])
+    opr = gr.create_operation(
+        op_type=op_type, name="opr", platform=TargetPlatform.ESPDL_INT8, inputs=[r0, r1, r2], outputs=[yr]
+    )
+    BypassAddLikePattern().export(opr, gr)
+    assert info.get_var_permute("yr") == [0, 1, 2, 3]
+    assert sum(1 for n in gr.operations.values() if n.type == "Transpose") == 2
+
+
+def test_espdl_quantize_onnx_skips_extra_graph_parse_when_inputs_and_collate_provided(tmp_path, monkeypatch):
+    import onnx
+    from onnx import TensorProto, helper
+
+    import esp_ppq.api.espdl_interface as espdl_iface
+
+    a_info = helper.make_tensor_value_info("a", TensorProto.BOOL, [1, 4])
+    b_info = helper.make_tensor_value_info("b", TensorProto.BOOL, [1, 4])
+    y_info = helper.make_tensor_value_info("y", TensorProto.BOOL, [1, 4])
+    or_node = helper.make_node("Or", inputs=["a", "b"], outputs=["y"], name="or0")
+    model = helper.make_model(
+        helper.make_graph([or_node], "bool_or_graph", inputs=[a_info, b_info], outputs=[y_info]),
+        opset_imports=[helper.make_opsetid("", 13)],
+    )
+    onnx_path = tmp_path / "bool_or.onnx"
+    onnx.save(model, str(onnx_path))
+
+    parse_calls = 0
+    orig_load = espdl_iface.load_onnx_graph
+
+    def _counting_load(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(espdl_iface, "load_onnx_graph", _counting_load)
+
+    sample = [torch.tensor([[True, False, True, False]]), torch.tensor([[False, False, True, True]])]
+    espdl_iface.espdl_quantize_onnx(
+        onnx_import_file=str(onnx_path),
+        espdl_export_file=str(tmp_path / "bool_or.espdl"),
+        calib_dataloader=[sample, sample],
+        calib_steps=2,
+        input_shape=[[1, 4], [1, 4]],
+        inputs=sample,
+        collate_fn=lambda batch: batch,
+        target="esp32p4",
+        quant_type="w8a8",
+        error_report=False,
+        skip_export=True,
+    )
+    assert parse_calls == 0
+
+
+@pytest.mark.parametrize("op_type", ["Max", "Min"])
+def test_espdl_minmax_always_aligns_to_output_and_exporter_backstop(tmp_path, monkeypatch, op_type):
+    import onnx
+    from onnx import TensorProto, helper
+
+    import esp_ppq.quantization.optim.refine as refine_mod
+    from esp_ppq.api.espdl_interface import espdl_quantize_onnx
+    from esp_ppq.api.setting import QuantizationSettingFactory
+    from esp_ppq.parser.espdl.espdl_typedef import ExporterPatternInfo
+    from esp_ppq.parser.espdl_exporter import EspdlExporter
+
+    x0 = helper.make_tensor_value_info("x0", TensorProto.FLOAT, [1, 4])
+    x1 = helper.make_tensor_value_info("x1", TensorProto.FLOAT, [1, 4])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    node = helper.make_node(op_type, inputs=["x0", "x1"], outputs=["y"], name="op0")
+    model = helper.make_model(
+        helper.make_graph([node], f"{op_type.lower()}_exp_check", inputs=[x0, x1], outputs=[y]),
+        opset_imports=[helper.make_opsetid("", 13)],
+    )
+    onnx_path = tmp_path / f"{op_type.lower()}.onnx"
+    onnx.save(model, str(onnx_path))
+
+    # Distinct input ranges force different scales unless aligned to output.
+    calib = [
+        [torch.tensor([[0.1, 0.2, 0.3, 0.4]]), torch.tensor([[10.0, 20.0, 30.0, 40.0]])],
+        [torch.tensor([[-0.2, 0.0, 0.2, 0.3]]), torch.tensor([[-15.0, 5.0, 15.0, 25.0]])],
+    ]
+
+    # All five alignment configurations must align Max/Min to output and export cleanly (CB-04).
+    # Align to Output / Align to Large emit no warning spam; explicit disabled modes emit one summary warning.
+    configs = [
+        ("align_to_output", True, True, "Align to Output", None),
+        ("align_to_large", True, True, "Align to Large", None),
+        ("align_none", True, True, "None", "align_elementwise_to='None'"),
+        ("fusion_off", False, True, "Align to Large", "fusion=False"),
+        ("align_quant_off", True, False, "Align to Large", "align_quantization=False"),
+    ]
+    emitted_warnings = []
+    monkeypatch.setattr(refine_mod, "ppq_warning", emitted_warnings.append)
+
+    for tag, fusion_on, align_on, elemwise_to, expected_warn_reason in configs:
+        emitted_warnings.clear()
+        setting = QuantizationSettingFactory.espdl_setting()
+        setting.fusion = fusion_on
+        setting.fusion_setting.align_quantization = align_on
+        setting.fusion_setting.align_elementwise_to = elemwise_to
+        q_graph = espdl_quantize_onnx(
+            onnx_import_file=str(onnx_path),
+            espdl_export_file=str(tmp_path / f"{op_type.lower()}_{tag}.espdl"),
+            calib_dataloader=calib,
+            calib_steps=2,
+            input_shape=[[1, 4], [1, 4]],
+            setting=setting,
+            target="esp32p4",
+            quant_type="w8a8",
+            error_report=False,
+        )
+        op = q_graph.operations["op0"]
+        out_scale = float(op.output_quant_config[0].scale)
+        for inp_cfg in op.input_quant_config:
+            assert float(inp_cfg.scale) == out_scale, f"{op_type} ({tag}) input/output scales diverged"
+        if expected_warn_reason is None:
+            assert emitted_warnings == [], f"{op_type} ({tag}) emitted unexpected warnings: {emitted_warnings}"
+        else:
+            assert len(emitted_warnings) == 1 and expected_warn_reason in emitted_warnings[0], (
+                f"{op_type} ({tag}) expected 1 warning with {expected_warn_reason!r}, got {emitted_warnings}"
+            )
+
+    # Exporter backstop (O-07): an unquantized/mismatched input still fails fast at export.
+    setting_fp32_inp = QuantizationSettingFactory.espdl_setting()
+    q_graph_bad = espdl_quantize_onnx(
+        onnx_import_file=str(onnx_path),
+        espdl_export_file=str(tmp_path / f"{op_type.lower()}_skip.espdl"),
+        calib_dataloader=calib,
+        calib_steps=2,
+        input_shape=[[1, 4], [1, 4]],
+        setting=setting_fp32_inp,
+        target="esp32p4",
+        quant_type="w8a8",
+        error_report=False,
+        skip_export=True,
+    )
+    bad_op = q_graph_bad.operations["op0"]
+    bad_op.input_quant_config[0]._dominator = bad_op.input_quant_config[0]
+    bad_op.input_quant_config[0].state = QuantizationStates.ACTIVATED
+    bad_op.input_quant_config[0].scale = bad_op.output_quant_config[0].scale * 4.0
+    ExporterPatternInfo().reset()
+    with pytest.raises(ValueError, match="matching per-tensor exponents"):
+        EspdlExporter().export(
+            file_path=str(tmp_path / f"{op_type.lower()}_bad.espdl"),
+            graph=q_graph_bad,
+        )
+
+
+def test_espdl_add_still_respects_align_elementwise_to(tmp_path):
+    import onnx
+    from onnx import TensorProto, helper
+
+    from esp_ppq.api.espdl_interface import espdl_quantize_onnx
+    from esp_ppq.api.setting import QuantizationSettingFactory
+
+    x0 = helper.make_tensor_value_info("x0", TensorProto.FLOAT, [1, 4])
+    x1 = helper.make_tensor_value_info("x1", TensorProto.FLOAT, [1, 4])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    node = helper.make_node("Add", inputs=["x0", "x1"], outputs=["y"], name="add0")
+    model = helper.make_model(
+        helper.make_graph([node], "add_align_check", inputs=[x0, x1], outputs=[y]),
+        opset_imports=[helper.make_opsetid("", 13)],
+    )
+    onnx_path = tmp_path / "add.onnx"
+    onnx.save(model, str(onnx_path))
+
+    calib = [
+        [torch.tensor([[0.1, 0.2, 0.3, 0.4]]), torch.tensor([[10.0, 20.0, 30.0, 40.0]])],
+        [torch.tensor([[-0.2, 0.0, 0.2, 0.3]]), torch.tensor([[-15.0, 5.0, 15.0, 25.0]])],
+    ]
+    setting = QuantizationSettingFactory.espdl_setting()
+    setting.fusion_setting.align_elementwise_to = "None"
+    q_graph = espdl_quantize_onnx(
+        onnx_import_file=str(onnx_path),
+        espdl_export_file=str(tmp_path / "add_none.espdl"),
+        calib_dataloader=calib,
+        calib_steps=2,
+        input_shape=[[1, 4], [1, 4]],
+        setting=setting,
+        target="esp32p4",
+        quant_type="w8a8",
+        error_report=False,
+        skip_export=True,
+    )
+    add_op = q_graph.operations["add0"]
+    assert float(add_op.input_quant_config[0].scale) != float(add_op.input_quant_config[1].scale)
+
+
+@pytest.mark.parametrize(
+    ("quant_type", "expected_qtype"),
+    [
+        ("w8a8", EspQuantType.S8),
+        ("w8a16", EspQuantType.S16),
+    ],
+)
+def test_espdl_pow_quantization_and_export_with_constant_exponent(tmp_path, monkeypatch, quant_type, expected_qtype):
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    from esp_ppq.api.espdl_interface import espdl_quantize_onnx
+    from esp_ppq.api.setting import QuantizationSettingFactory
+    from esp_ppq.core import DataType
+    from esp_ppq.parser.espdl.espdl_typedef import ExporterPatternInfo
+
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    exp_init = numpy_helper.from_array(np.array([2.0], dtype=np.float32), name="exp_const")
+    node = helper.make_node("Pow", inputs=["x", "exp_const"], outputs=["y"], name="pow0")
+    model = helper.make_model(
+        helper.make_graph([node], "pow_quant_check", inputs=[x], outputs=[y], initializer=[exp_init]),
+        opset_imports=[helper.make_opsetid("", 13)],
+    )
+    onnx_path = tmp_path / f"pow_{quant_type}.onnx"
+    espdl_path = tmp_path / f"pow_{quant_type}.espdl"
+    onnx.save(model, str(onnx_path))
+
+    calib = [
+        torch.tensor([[0.5, 1.0, 1.5, 2.0]]),
+        torch.tensor([[0.25, 0.75, 1.25, 2.5]]),
+    ]
+    captured = {}
+    orig_prepare = EspdlExporter.prepare_graph
+
+    def _capture_prepare(self, graph, *args, **kwargs):
+        prepared = orig_prepare(self, graph, *args, **kwargs)
+        info = ExporterPatternInfo()
+        pow_op = prepared.operations["pow0"]
+        captured["quant_type"] = pow_op.attributes["quant_type"]
+        captured["dtypes"] = {var.name: var.dtype for var in (pow_op.inputs[0], pow_op.inputs[1], pow_op.outputs[0])}
+        captured["exponents"] = {
+            var.name: info.get_var_exponents(var.name)
+            for var in (pow_op.inputs[0], pow_op.inputs[1], pow_op.outputs[0])
+        }
+        return prepared
+
+    monkeypatch.setattr(EspdlExporter, "prepare_graph", _capture_prepare)
+    espdl_quantize_onnx(
+        onnx_import_file=str(onnx_path),
+        espdl_export_file=str(espdl_path),
+        calib_dataloader=calib,
+        calib_steps=2,
+        input_shape=[1, 4],
+        setting=QuantizationSettingFactory.espdl_setting(),
+        target="esp32p4",
+        quant_type=quant_type,
+        error_report=False,
+    )
+
+    assert espdl_path.exists() and espdl_path.stat().st_size > 0
+    assert captured["quant_type"] == expected_qtype
+    expected_dtype = DataType.INT16 if expected_qtype == EspQuantType.S16 else DataType.INT8
+    for var_name in ("x", "exp_const", "y"):
+        assert captured["dtypes"][var_name] == expected_dtype
+        exponents = captured["exponents"][var_name]
+        assert isinstance(exponents, list) and len(exponents) == 1 and isinstance(exponents[0], int)
