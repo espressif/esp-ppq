@@ -10,9 +10,13 @@ from torch import _VF
 
 from esp_ppq.core import (
     ESPDL_QUANT_PLATFORMS,
+    ESPDL_S3_PLATFORMS,
     GRU_FLATTEN_WEIGHT_ATTRIB,
     LSTM_FLATTEN_WEIGHT_ATTRIB,
     DataType,
+    QuantizationStates,
+    QuantizationVisibility,
+    RoundingPolicy,
     TargetPlatform,
     convert_any_to_python_primary_type,
 )
@@ -2954,12 +2958,12 @@ def LeakyRelu_forward(op: Operation, values: List[torch.Tensor], ctx: TorchBacke
     return output
 
 
-# esp-dl's quantized LayerNorm kernel is shared by P4, S3, and C. Rounding
-# comes from each platform's quant config: P4 is half-even, S3 and C are
-# half-up. int8 sums truncate to int32; int16 sums stay in int64.
+# esp-dl's quantized LayerNorm kernel (Scheme B) is shared by P4, S3, and C.
+# Rounding comes from each platform's quant config: P4 is half-even, S3 and C
+# are half-up. Both int8 and int16 accumulate sums in int64.
 # ``op.platform`` selects ESP-DL emulation; ``config.num_of_bits`` selects the
 # 8-bit or 16-bit kernel (and matches ``InsertQuantTypePattern`` at export).
-def _layernorm_dominant_config(config):
+def _norm_dominant_config(config):
     parent = getattr(config, 'dominated_by', None)
     if parent is not None and parent is not config:
         return parent
@@ -2973,14 +2977,15 @@ def _layernorm_configs(op: Operation, has_bias: bool) -> Optional[list]:
     if len(in_cfg) < 2 or len(out_cfg) < 1 or (has_bias and len(in_cfg) < 3):
         return None
     picked = [in_cfg[0], in_cfg[1], out_cfg[0]] if not has_bias else [in_cfg[0], in_cfg[1], in_cfg[2], out_cfg[0]]
-    return [_layernorm_dominant_config(config) for config in picked]
+    return [_norm_dominant_config(config) for config in picked]
 
 
-def _layernorm_quantization(op: Operation, has_bias: bool) -> Optional[Tuple[List[float], list, bool]]:
-    """Symmetric int8 or int16 scales for the device kernel.
+def _layernorm_quantization(op: Operation, has_bias: bool) -> Optional[Tuple[List[float], list, int]]:
+    """Symmetric int8 or int16 scales for the Scheme-B esp-dl LayerNorm kernel.
 
-    Returns (scales, configs, accum_int32). int8 sums truncate to int32 and
-    int16 sums stay in int64. None keeps the float reference before calibration.
+    Returns (scales, configs, bits). Both int8 and int16 accumulate sums in
+    int64 and run the Scheme-B two-stage integer affine pipeline. None keeps
+    the float reference before calibration.
     """
     use_emulator = getattr(op, 'platform', None) in ESPDL_QUANT_PLATFORMS or os.environ.get(
         'ESPDL_LAYERNORM_DEVICE_EMULATE', '0'
@@ -2988,10 +2993,10 @@ def _layernorm_quantization(op: Operation, has_bias: bool) -> Optional[Tuple[Lis
     configs = _layernorm_configs(op, has_bias) if use_emulator else None
     if not configs:
         return None
-    for bits, accum_int32 in ((8, True), (16, False)):
+    for bits in (8, 16):
         scales = [_extract_sym_scale(config, bits) for config in configs]
         if all(scale is not None for scale in scales):
-            return scales, configs, accum_int32
+            return scales, configs, bits
     if all(_extract_sym_scale(config, int(getattr(config, 'num_of_bits', 0))) is not None for config in configs):
         bit_widths = [int(getattr(config, 'num_of_bits', 0)) for config in configs]
         raise ValueError(
@@ -3000,24 +3005,53 @@ def _layernorm_quantization(op: Operation, has_bias: bool) -> Optional[Tuple[Lis
     return None
 
 
-def _layernorm_fp32_scalars(device, n: int, eps: float):
-    one = torch.tensor(1.0, dtype=torch.float32, device=device)
-    inv_n = one / torch.tensor(float(n), dtype=torch.float32, device=device)
-    eps_t = torch.tensor(float(eps), dtype=torch.float32, device=device)
-    return one, inv_n, eps_t
+def _u64_to_fp32(val: torch.Tensor) -> torch.Tensor:
+    """Convert non-negative int64 sums to fp32 via hi/lo uint32 split, matching esp-dl kernels."""
+    lo = (val & 0xFFFFFFFF).to(torch.float32)
+    hi = ((val >> 32) & 0xFFFFFFFF).to(torch.float32)
+    two32 = torch.tensor(4294967296.0, dtype=torch.float32, device=val.device)
+    return hi * two32 + lo
 
 
-def _layernorm_inv_std(arg: torch.Tensor) -> torch.Tensor:
-    """1/sqrt(arg) in fp32.
+def _int64_shift_and_round(value: torch.Tensor, shift: torch.Tensor, rounding: RoundingPolicy) -> torch.Tensor:
+    """Right-shift signed int64 tensor by shift in [0, 31] with platform rounding."""
+    shift_safe = shift.clamp(min=1)
+    half = torch.ones_like(shift_safe) << (shift_safe - 1)
+    if rounding == RoundingPolicy.ROUND_HALF_EVEN:
+        q = value >> shift_safe
+        mask = (half << 1) - 1
+        rem = value & mask
+        shifted = q + ((rem + (q & 1)) > half).to(torch.int64)
+    elif rounding == RoundingPolicy.ROUND_HALF_UP:
+        shifted = (value + half) >> shift_safe
+    else:
+        raise ValueError(f'Unsupported ESP-DL integer shift rounding policy: {rounding}')
+    return torch.where(shift == 0, value, shifted)
 
-    Matches ``dl::math::fast_inv_sqrt`` while ``DL_FAST_MATH`` is 0, which is
-    ``1.0f / sqrtf``. The float LayerNorm kernel still uses ``sqrt_newton``.
-    """
-    one = torch.tensor(1.0, dtype=torch.float32, device=arg.device)
-    return one / torch.sqrt(arg)
+
+def _decompose_norm_gain(gain: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Decompose positive fp32 gain into 15-bit mantissa m_row in [16384, 32767] and unbiased exp e_gain."""
+    bits_u32 = gain.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    e_gain = ((bits_u32 >> 23) & 0xFF) - 126
+    m_row = ((((bits_u32 >> 8) & 0x7FFF) | 0x8000) + 1) >> 1
+    overflow = m_row == 32768
+    m_row = torch.where(overflow, torch.full_like(m_row, 16384), m_row)
+    e_gain = torch.where(overflow, e_gain + 1, e_gain)
+    return m_row, e_gain
 
 
-def _layernorm_to_codes(value: torch.Tensor, scale: torch.Tensor, config) -> torch.Tensor:
+def _pow2_f32(exponent: int, device) -> torch.Tensor:
+    """Compute 2**exponent as float32 matching esp-dl dl::pow2_f32 (0.0 for <-149, FLT_MAX for >127)."""
+    if exponent > 127:
+        val = torch.finfo(torch.float32).max
+    elif exponent < -149:
+        val = 0.0
+    else:
+        val = math.ldexp(1.0, exponent)
+    return torch.tensor(val, dtype=torch.float32, device=device)
+
+
+def _norm_to_codes(value: torch.Tensor, scale: torch.Tensor, config) -> torch.Tensor:
     codes = ppq_tensor_round(value / scale, config.rounding)
     return codes.clamp(int(config.quant_min), int(config.quant_max)).to(torch.int64)
 
@@ -3034,12 +3068,21 @@ def _layernorm_integer(
     eps: float,
     scales: Sequence[float],
     configs: Sequence,
-    accum_int32: bool,
+    bits: int,
 ) -> torch.Tensor:
-    x32 = x.float()
-    n = int(x32.shape[-1])
-    one, inv_n, eps_t = _layernorm_fp32_scalars(x.device, n, eps)
-    if bias is None:
+    """Scheme-B device fixed-point emulator matching esp-dl dl_layernorm_c.cpp and P4 / S3 PIE kernels.
+
+    Bit-exact with ``dl_layernorm_c.cpp`` and P4/S3 PIE assembly kernels.
+    """
+    orig_shape = x.shape
+    orig_dtype = x.dtype
+    device = x.device
+    n = int(orig_shape[-1])
+    one = torch.tensor(1.0, dtype=torch.float32, device=device)
+    inv_n = one / torch.tensor(float(n), dtype=torch.float32, device=device)
+    eps_t = torch.tensor(float(eps), dtype=torch.float32, device=device)
+    has_bias = bias is not None
+    if not has_bias:
         x_scale, w_scale, y_scale = scales
         b_scale = 0.0
         x_cfg, w_cfg, y_cfg = configs
@@ -3048,37 +3091,75 @@ def _layernorm_integer(
         x_scale, w_scale, b_scale, y_scale = scales
         x_cfg, w_cfg, b_cfg, y_cfg = configs
 
-    x_scale_t = torch.tensor(x_scale, dtype=torch.float32, device=x.device)
-    w_scale_t = torch.tensor(w_scale, dtype=torch.float32, device=x.device)
-    b_scale_t = torch.tensor(b_scale, dtype=torch.float32, device=x.device)
-    y_scale_t = torch.tensor(y_scale, dtype=torch.float32, device=x.device)
-    x_codes = _layernorm_to_codes(x32, x_scale_t, x_cfg)
-    w_codes = _layernorm_to_codes(weight.float(), w_scale_t, w_cfg)
-    if bias is None:
-        b_codes = torch.zeros(n, dtype=torch.int64, device=x.device)
+    x_scale_t = torch.tensor(x_scale, dtype=torch.float32, device=device)
+    w_scale_t = torch.tensor(w_scale, dtype=torch.float32, device=device)
+    y_scale_t = torch.tensor(y_scale, dtype=torch.float32, device=device)
+    x_2d = x.float().reshape(-1, n)
+    x_codes = _norm_to_codes(x_2d, x_scale_t, x_cfg)
+    w_codes = _norm_to_codes(weight.float().reshape(n), w_scale_t, w_cfg)
+    if has_bias:
+        b_scale_t = torch.tensor(b_scale, dtype=torch.float32, device=device)
+        b_codes = _norm_to_codes(bias.float().reshape(n), b_scale_t, b_cfg)
     else:
-        b_codes = _layernorm_to_codes(bias.float(), b_scale_t, b_cfg)
+        b_codes = None
 
     sum_val = x_codes.sum(dim=-1, dtype=torch.int64)
-    sumsq = x_codes.square().sum(dim=-1, dtype=torch.int64)
-    if accum_int32:
-        sum_val = sum_val.to(torch.int32).to(torch.int64)
-        sumsq = sumsq.to(torch.int32).to(torch.int64)
-    var_q = (n * sumsq - sum_val * sum_val).to(torch.float32) * (inv_n * inv_n)
-    var_scaled = torch.clamp(var_q, min=0) * (x_scale_t * x_scale_t)
-    arg = var_scaled + eps_t
-    inv_std = _layernorm_inv_std(arg)
-
+    sumsq = (x_codes * x_codes).sum(dim=-1, dtype=torch.int64)
     mean_q = sum_val.to(torch.float32) * inv_n
-    gain = inv_std * x_scale_t
-    centered = (x_codes.to(torch.float32) - mean_q.unsqueeze(-1)) * gain.unsqueeze(-1)
-    y_rescale_t = one / y_scale_t
-    norm_a = w_codes.to(torch.float32).reshape(-1) * w_scale_t * y_rescale_t
-    norm_b = b_codes.to(torch.float32).reshape(-1) * b_scale_t * y_rescale_t
-    scaled = centered * norm_a
-    codes = ppq_tensor_round(scaled + norm_b, y_cfg.rounding)
-    codes = codes.clamp(int(y_cfg.quant_min), int(y_cfg.quant_max))
-    return (codes * y_scale_t).to(dtype=x.dtype)
+    var_num = (n * sumsq - sum_val * sum_val).clamp(min=0)
+    var_num_f = _u64_to_fp32(var_num)
+
+    e_x = int(round(math.log2(x_scale)))
+    e_w = int(round(math.log2(w_scale)))
+    e_y = int(round(math.log2(y_scale)))
+    e_b = int(round(math.log2(b_scale))) if has_bias else 0
+
+    scale_x_f = _pow2_f32(e_x, device)
+    inv_n2_is2 = (inv_n * inv_n) * (scale_x_f * scale_x_f)
+    var_eps = var_num_f * inv_n2_is2 + eps_t
+    g_std = scale_x_f / torch.sqrt(var_eps)
+
+    m_row, e_std = _decompose_norm_gain(g_std)
+
+    k_bits_plus1 = 9 if bits == 8 else 17
+    s_total_base = 15 - (e_w - e_y)
+    e_b_minus_y = (e_b - e_y) if has_bias else -1024
+    s2_max = max(8, min(20, 14 + (e_y - e_b))) if has_bias else 14
+
+    s1_min = (4 - e_std).clamp(0, k_bits_plus1)
+    s_total = s_total_base - e_std
+    s1_pos = torch.maximum(s1_min, s_total - s2_max).clamp(0, 31)
+    s2_pos = (s_total - s1_pos).clamp(0, 31)
+    s1_pos = (s_total - s2_pos).clamp(0, 31)
+    neg_total = s_total < 0
+    s1 = torch.where(neg_total, torch.zeros_like(s1_pos), s1_pos)
+    s2 = torch.where(neg_total, s_total.clamp(min=-31), s2_pos)
+
+    c_mean = ppq_tensor_round(-mean_q * m_row.to(torch.float32), y_cfg.rounding).to(torch.int64)
+
+    p = x_codes * m_row.unsqueeze(-1) + c_mean.unsqueeze(-1)
+    u = _int64_shift_and_round(p, s1.unsqueeze(-1), y_cfg.rounding).clamp(-32768, 32767)
+    acc = u * w_codes.unsqueeze(0)
+    s2_col = s2.unsqueeze(-1)
+    acc = torch.where(s2_col < 0, acc << (-s2_col).clamp(min=0), acc)
+
+    if has_bias:
+        delta_b = s2_col.clamp(min=0) + e_b_minus_y
+        pos_shift = delta_b.clamp(min=0, max=47)
+        b_pos = b_codes.unsqueeze(0) << pos_shift
+        neg_shift = (-delta_b).clamp(min=0)
+        b_neg = torch.where(
+            neg_shift >= 16,
+            torch.zeros_like(b_pos),
+            _int64_shift_and_round(b_codes.unsqueeze(0), neg_shift.clamp(max=15), y_cfg.rounding),
+        )
+        b_term = torch.where(delta_b >= 0, b_pos, b_neg)
+        acc = acc + b_term
+
+    y_codes = _int64_shift_and_round(acc, s2_col.clamp(min=0), y_cfg.rounding).clamp(
+        int(y_cfg.quant_min), int(y_cfg.quant_max)
+    )
+    return (y_codes.to(torch.float32) * y_scale_t).reshape(orig_shape).to(dtype=orig_dtype)
 
 
 def LayerNorm_forward(op: Operation, values: List[torch.Tensor], ctx: TorchBackendContext = None, **kwargs):
@@ -3166,9 +3247,9 @@ def LayerNorm_forward(op: Operation, values: List[torch.Tensor], ctx: TorchBacke
             f'Layernorm {op.name} on esp-dl only normalizes the last dimension; '
             f'scale and bias must have shape {expected}.'
         )
-    scales, configs, accum_int32 = quant
+    scales, configs, bits = quant
     with torch.no_grad():
-        emulated = _layernorm_integer(x, weight, bias, eps, scales, configs, accum_int32)
+        emulated = _layernorm_integer(x, weight, bias, eps, scales, configs, bits)
     needs_grad = torch.is_grad_enabled() and any(
         tensor is not None and tensor.requires_grad for tensor in (x, weight, bias)
     )
@@ -3177,6 +3258,142 @@ def LayerNorm_forward(op: Operation, values: List[torch.Tensor], ctx: TorchBacke
     reference = _layernorm_torch(x, weight, bias, eps)
     # Backward follows F.layer_norm. The forward value stays on the integer kernel.
     return ste_keep_emulated_forward(emulated, reference)
+
+
+def _rmsnorm_quantization(op: Operation) -> Optional[Tuple[int, float, Optional[float], float, list]]:
+    """Symmetric int8 or int16 scales for the esp-dl RMSNormalization kernel.
+
+    Returns (bits, x_scale, w_scale, y_scale, [x_cfg, w_cfg, y_cfg]).
+    ``w_scale`` is None when scale is explicitly kept in FP32 (legacy f32w kernel).
+    Returns None before calibration to keep the float reference.
+    """
+    use_emulator = getattr(op, 'platform', None) in ESPDL_QUANT_PLATFORMS or os.environ.get(
+        'ESPDL_RMSNORM_DEVICE_EMULATE', '0'
+    ) in ('1', 'true', 'True')
+    if not use_emulator:
+        return None
+    in_cfg = list(getattr(op, 'input_quant_config', ()) or ())
+    out_cfg = list(getattr(op, 'output_quant_config', ()) or ())
+    if len(in_cfg) < 2 or len(out_cfg) < 1:
+        return None
+    x_cfg = _norm_dominant_config(in_cfg[0])
+    w_cfg = _norm_dominant_config(in_cfg[1])
+    y_cfg = _norm_dominant_config(out_cfg[0])
+    w_is_fp32 = (
+        getattr(w_cfg, 'state', None) == QuantizationStates.FP32
+        or getattr(w_cfg, 'visibility', None) == QuantizationVisibility.INTERNAL
+    )
+    active_cfgs = [x_cfg, y_cfg] if w_is_fp32 else [x_cfg, w_cfg, y_cfg]
+
+    for bits in (8, 16):
+        scales = [_extract_sym_scale(cfg, bits) for cfg in active_cfgs]
+        if all(s is not None for s in scales):
+            if w_is_fp32:
+                return bits, scales[0], None, scales[1], [x_cfg, w_cfg, y_cfg]
+            return bits, scales[0], scales[1], scales[2], [x_cfg, w_cfg, y_cfg]
+
+    if all(_extract_sym_scale(cfg, int(getattr(cfg, 'num_of_bits', 0))) is not None for cfg in active_cfgs):
+        bit_widths = [int(getattr(cfg, 'num_of_bits', 0)) for cfg in active_cfgs]
+        raise ValueError(
+            f'RMSNormalization {op.name} on esp-dl requires all quantized tensors to share one bit width '
+            f'(8 or 16), got {bit_widths}.'
+        )
+    return None
+
+
+def _rmsnorm_torch(x: torch.Tensor, scale: torch.Tensor, eps: float, axis: int, stash_type: int) -> torch.Tensor:
+    """ONNX RMSNormalization reference, for the float path and for backward."""
+    orig_dtype = x.dtype
+    compute_dtype = torch.float32 if stash_type == 1 else orig_dtype
+    x_compute = x.to(compute_dtype) if orig_dtype != compute_dtype else x
+    scale_compute = scale.to(compute_dtype) if scale.dtype != compute_dtype else scale
+
+    x_squared = x_compute.pow(2)
+    normalized_axes = list(range(axis, x.ndim))
+    x_squared_mean = x_squared.mean(dim=normalized_axes, keepdim=True)
+    rms = torch.sqrt(x_squared_mean + eps)
+    output = (x_compute / rms) * scale_compute
+    if output.dtype != orig_dtype:
+        output = output.to(orig_dtype)
+    return output
+
+
+def _rmsnorm_integer(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    eps: float,
+    axis: int,
+    quant: Tuple[int, float, Optional[float], float, list],
+) -> torch.Tensor:
+    """Device fixed-point emulator matching esp-dl dl_rmsnorm_c.cpp and P4 / S3 PIE kernels.
+
+    Bit-exact with ``dl_rmsnorm_c.cpp`` and P4/S3 PIE assembly kernels.
+    """
+    bits, x_scale, w_scale, y_scale, configs = quant
+    x_cfg, w_cfg, y_cfg = configs
+    orig_shape = x.shape
+    orig_dtype = x.dtype
+    device = x.device
+
+    outer_num = math.prod(orig_shape[:axis]) if axis > 0 else 1
+    inner_dim = math.prod(orig_shape[axis:])
+
+    x_scale_t = torch.tensor(x_scale, dtype=torch.float32, device=device)
+    y_scale_t = torch.tensor(y_scale, dtype=torch.float32, device=device)
+    x_2d = x.float().reshape(outer_num, inner_dim)
+    x_codes = _norm_to_codes(x_2d, x_scale_t, x_cfg)
+
+    sumsq = (x_codes * x_codes).sum(dim=-1, dtype=torch.int64)
+    sumsq_f = _u64_to_fp32(sumsq)
+
+    e_x = int(round(math.log2(x_scale)))
+    e_y = int(round(math.log2(y_scale)))
+    one = torch.tensor(1.0, dtype=torch.float32, device=device)
+    inv_n = one / torch.tensor(float(inner_dim), dtype=torch.float32, device=device)
+    scale_x_f = _pow2_f32(e_x, device)
+    inv_n_is2 = inv_n * (scale_x_f * scale_x_f)
+    eps_t = torch.tensor(float(eps), dtype=torch.float32, device=device)
+    ms_eps = sumsq_f * inv_n_is2 + eps_t
+    rms = torch.sqrt(ms_eps)
+
+    if w_scale is None:
+        # Legacy FP32 scale kernel (rmsnorm_*_f32w)
+        scale_factor = _pow2_f32(e_x - e_y, device)
+        rms_gain = (scale_factor / rms).unsqueeze(-1)
+        w_flat = scale.float().reshape(1, inner_dim)
+        prod = (x_codes.to(torch.float32) * rms_gain) * w_flat
+        # Match esp-dl dl::tool::round_and_saturate: 0 * inf = NaN (eps=0 all-zero row) maps to 0.
+        prod = torch.where(torch.isnan(prod), torch.zeros_like(prod), prod)
+        y_codes = ppq_tensor_round(prod, y_cfg.rounding).clamp(int(y_cfg.quant_min), int(y_cfg.quant_max))
+        return (y_codes * y_scale_t).reshape(orig_shape).to(dtype=orig_dtype)
+
+    w_scale_t = torch.tensor(w_scale, dtype=torch.float32, device=device)
+    w_codes = _norm_to_codes(scale.float().reshape(inner_dim), w_scale_t, w_cfg)
+
+    g_rms = scale_x_f / rms
+    m_row, e_rms = _decompose_norm_gain(g_rms)
+
+    k_bits_plus1 = 9 if bits == 8 else 17
+    e_w = int(round(math.log2(w_scale)))
+    s_total_base = 15 - (e_w - e_y)
+    s1_min = (4 - e_rms).clamp(0, k_bits_plus1)
+    s_total = s_total_base - e_rms
+    s1_pos = torch.maximum(s1_min, s_total - 14).clamp(0, 31)
+    s2_pos = (s_total - s1_pos).clamp(0, 31)
+    s1_pos = (s_total - s2_pos).clamp(0, 31)
+    neg_total = s_total < 0
+    s1 = torch.where(neg_total, torch.zeros_like(s1_pos), s1_pos)
+    s2 = torch.where(neg_total, s_total.clamp(min=-31), s2_pos)
+
+    p = x_codes * m_row.unsqueeze(-1)
+    u = _int64_shift_and_round(p, s1.unsqueeze(-1), y_cfg.rounding).clamp(-32768, 32767)
+    acc = u * w_codes.unsqueeze(0)
+    s2_col = s2.unsqueeze(-1)
+    acc = torch.where(s2_col < 0, acc << (-s2_col).clamp(min=0), acc)
+    y_codes = _int64_shift_and_round(acc, s2_col.clamp(min=0), y_cfg.rounding).clamp(
+        int(y_cfg.quant_min), int(y_cfg.quant_max)
+    )
+    return (y_codes.to(torch.float32) * y_scale_t).reshape(orig_shape).to(dtype=orig_dtype)
 
 
 def RMSNormalization_forward(
@@ -3243,29 +3460,22 @@ def RMSNormalization_forward(
             f'implies axis={x.ndim - len(normalized_shape)}'
         )
 
-    orig_dtype = x.dtype
+    quant = _rmsnorm_quantization(op)
+    if quant is None:
+        return _rmsnorm_torch(x, scale, eps, axis, stash_type)
 
-    # stash_type 1 = float32
-    if stash_type == 1:
-        compute_dtype = torch.float32
-    else:
-        compute_dtype = orig_dtype
-
-    x_compute = x.to(compute_dtype) if orig_dtype != compute_dtype else x
-    scale_compute = scale.to(compute_dtype) if scale.dtype != compute_dtype else scale
-
-    # RMS = sqrt(mean(X^2) + epsilon)
-    x_squared = x_compute.pow(2)
-    normalized_axes = list(range(axis, x.ndim))
-    x_squared_mean = x_squared.mean(dim=normalized_axes, keepdim=True)
-    rms = torch.sqrt(x_squared_mean + eps)
-
-    normalized = x_compute / rms
-    output = normalized * scale_compute
-
-    if output.dtype != orig_dtype:
-        output = output.to(orig_dtype)
-    return output
+    if tuple(scale.shape) != tuple(x.shape[axis:]):
+        raise ValueError(
+            f'RMSNormalization {op.name} on esp-dl requires scale shape {tuple(x.shape[axis:])}, '
+            f'got {tuple(scale.shape)}.'
+        )
+    with torch.no_grad():
+        emulated = _rmsnorm_integer(x, scale, eps, axis, quant)
+    needs_grad = torch.is_grad_enabled() and any(tensor is not None and tensor.requires_grad for tensor in (x, scale))
+    if not needs_grad:
+        return emulated
+    reference = _rmsnorm_torch(x, scale, eps, axis, stash_type)
+    return ste_keep_emulated_forward(emulated, reference)
 
 
 def skipLayerNormPlugin_forward(op: Operation, values: List[torch.Tensor], ctx: TorchBackendContext = None, **kwargs):
@@ -4927,14 +5137,207 @@ def InverseSigmoid_forward(
     return inverse_sigmoid_reference(x.float().contiguous(), eps).to(dtype=orig_dtype)
 
 
+def _lpnorm_quantization(op: Operation) -> Optional[Tuple[int, float, float, list]]:
+    """Symmetric int8 or int16 scales for the esp-dl LpNormalization kernel.
+
+    Returns (bits, x_scale, y_scale, [x_cfg, y_cfg]), or None before calibration.
+    """
+    use_emulator = getattr(op, 'platform', None) in ESPDL_QUANT_PLATFORMS or os.environ.get(
+        'ESPDL_LPNORM_DEVICE_EMULATE', '0'
+    ) in ('1', 'true', 'True')
+    if not use_emulator:
+        return None
+    in_cfg = list(getattr(op, 'input_quant_config', ()) or ())
+    out_cfg = list(getattr(op, 'output_quant_config', ()) or ())
+    if len(in_cfg) < 1 or len(out_cfg) < 1:
+        return None
+    x_cfg = _norm_dominant_config(in_cfg[0])
+    y_cfg = _norm_dominant_config(out_cfg[0])
+    configs = [x_cfg, y_cfg]
+    for bits in (8, 16):
+        scales = [_extract_sym_scale(cfg, bits) for cfg in configs]
+        if all(s is not None for s in scales):
+            return bits, scales[0], scales[1], configs
+    if all(_extract_sym_scale(cfg, int(getattr(cfg, 'num_of_bits', 0))) is not None for cfg in configs):
+        bit_widths = [int(getattr(cfg, 'num_of_bits', 0)) for cfg in configs]
+        raise ValueError(
+            f'LpNormalization {op.name} on esp-dl requires input and output to share one bit width '
+            f'(8 or 16), got {bit_widths}.'
+        )
+    return None
+
+
+def _decompose_lpnorm_scale(g: torch.Tensor, min_shift: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Decompose positive fp32 gain g into 15-bit m in [16384, 32767] and shift in [min_shift, 31]."""
+    bits_u32 = g.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    abs_bits = bits_u32 & 0x7FFFFFFF
+    invalid = ((bits_u32 & 0x80000000) != 0) | (abs_bits == 0) | (abs_bits > 0x7F800000)
+    is_inf = abs_bits == 0x7F800000
+
+    exp_ieee = (bits_u32 >> 23) & 0xFF
+    m_row = ((((bits_u32 >> 8) & 0x7FFF) | 0x8000) + 1) >> 1
+    overflow = m_row == 32768
+    m_row = torch.where(overflow, torch.full_like(m_row, 16384), m_row)
+    exp_ieee = torch.where(overflow, exp_ieee + 1, exp_ieee)
+
+    shift = 141 - exp_ieee
+    too_small = shift < min_shift
+    m_row = torch.where(too_small, torch.full_like(m_row, 32767), m_row)
+    shift = torch.where(too_small, torch.full_like(shift, min_shift), shift)
+    shift = shift.clamp(max=31)
+
+    m_row = torch.where(is_inf, torch.full_like(m_row, 32767), m_row)
+    shift = torch.where(is_inf, torch.full_like(shift, min_shift), shift)
+    m_row = torch.where(invalid, torch.zeros_like(m_row), m_row)
+    shift = torch.where(invalid, torch.full_like(shift, min_shift), shift)
+    return m_row, shift
+
+
+def _lpnorm_integer(
+    x: torch.Tensor,
+    p: int,
+    pos_axis: int,
+    quant: Tuple[int, float, float, list],
+    min_shift: int,
+    tile_shared_shift: bool = False,
+) -> torch.Tensor:
+    """Device fixed-point emulator matching esp-dl dl_lpnorm_c.cpp / P4 / S3 kernels."""
+    bits, x_scale, y_scale, configs = quant
+    x_cfg, y_cfg = configs
+    orig_shape = x.shape
+    orig_dtype = x.dtype
+    device = x.device
+
+    outer_num = math.prod(orig_shape[:pos_axis]) if pos_axis > 0 else 1
+    reduce_len = orig_shape[pos_axis]
+    inner_stride = math.prod(orig_shape[pos_axis + 1 :]) if pos_axis + 1 < x.ndim else 1
+
+    x_scale_t = torch.tensor(x_scale, dtype=torch.float32, device=device)
+    y_scale_t = torch.tensor(y_scale, dtype=torch.float32, device=device)
+    x_3d = x.float().reshape(outer_num, reduce_len, inner_stride)
+    x_codes = _norm_to_codes(x_3d, x_scale_t, x_cfg)
+
+    if p == 1:
+        acc = x_codes.abs().sum(dim=1, dtype=torch.int64)
+    else:
+        acc = (x_codes * x_codes).sum(dim=1, dtype=torch.int64)
+
+    acc_f = _u64_to_fp32(acc)
+    nz = acc > 0
+    norm = acc_f if p == 1 else torch.sqrt(acc_f)
+
+    e_y = int(round(math.log2(y_scale)))
+    out_scale_t = _pow2_f32(-e_y, device)
+    safe_norm = torch.where(nz, norm, torch.ones_like(norm))
+    g = torch.where(nz, out_scale_t / safe_norm, torch.zeros_like(norm))
+
+    m_c, s_c = _decompose_lpnorm_scale(g, min_shift)
+    m_c = torch.where(nz, m_c, torch.zeros_like(m_c))
+    s_c = torch.where(nz, s_c, torch.full_like(s_c, 31))
+
+    if inner_stride == 1 or not tile_shared_shift:
+        # Per-channel shift path: InnerReduce on all targets, and InnerKeep on ESP32-P4/S31
+        # (ESP.SRCMB.*.Q.QACC) and generic C (dl_lpnorm_c.cpp).
+        s_eff = torch.where(nz, s_c, torch.full_like(s_c, min_shift))
+        prod = x_codes * m_c.unsqueeze(1)
+        y_codes = _int64_shift_and_round(prod, s_eff.unsqueeze(1), y_cfg.rounding).clamp(
+            int(y_cfg.quant_min), int(y_cfg.quant_max)
+        )
+        return (y_codes.to(torch.float32) * y_scale_t).reshape(orig_shape).to(dtype=orig_dtype)
+
+    # ESP32-S3 (TIE728) InnerKeep path: lacks per-lane Q.QACC shift -> 16B-lane tile shift alignment
+    # (s8 -> 16 lanes, s16 -> 8 lanes).
+    tile_w = 16 if bits == 8 else 8
+    pad = (-inner_stride) % tile_w
+    if pad > 0:
+        m_pad = F.pad(m_c, (0, pad), value=0)
+        s_pad = F.pad(s_c, (0, pad), value=31)
+    else:
+        m_pad = m_c
+        s_pad = s_c
+
+    num_tiles = (inner_stride + pad) // tile_w
+    m_tiles = m_pad.reshape(outer_num, num_tiles, tile_w)
+    s_tiles = s_pad.reshape(outer_num, num_tiles, tile_w)
+
+    s_tile = s_tiles.amin(dim=-1, keepdim=True).clamp(min=min_shift)
+    ds = s_tiles - s_tile
+    # TIE728 aligns m_tile using scalar round-half-up.
+    ds_clamped = ds.clamp(min=1, max=15)
+    m_aligned = (m_tiles + (torch.ones_like(ds_clamped) << (ds_clamped - 1))) >> ds_clamped
+    m_tiles = torch.where(
+        (m_tiles > 0) & (ds >= 16),
+        torch.zeros_like(m_tiles),
+        torch.where((m_tiles > 0) & (ds > 0), m_aligned, m_tiles),
+    )
+
+    m_final = m_tiles.reshape(outer_num, num_tiles * tile_w)[:, :inner_stride]
+    s_final = s_tile.expand(outer_num, num_tiles, tile_w).reshape(outer_num, num_tiles * tile_w)[:, :inner_stride]
+
+    prod = x_codes * m_final.unsqueeze(1)
+    y_codes = _int64_shift_and_round(prod, s_final.unsqueeze(1), y_cfg.rounding).clamp(
+        int(y_cfg.quant_min), int(y_cfg.quant_max)
+    )
+    return (y_codes.to(torch.float32) * y_scale_t).reshape(orig_shape).to(dtype=orig_dtype)
+
+
+def _lpnorm_export_perm(op: Operation, ndim: int, ctx: Optional[TorchBackendContext]) -> Optional[List[int]]:
+    """Return the physical layout perm ESP-DL export applies to ``op``'s input."""
+    if not op.inputs:
+        return None
+    from esp_ppq.parser.espdl.layout_patterns import infer_graph_export_perms, infer_var_export_perm
+
+    in_var = op.inputs[0]
+    if ctx is not None and getattr(ctx, 'graph', None) is not None:
+        if getattr(ctx, 'export_perms', None) is None:
+            ctx.export_perms = infer_graph_export_perms(ctx.graph)
+        perm = ctx.export_perms.get(in_var.name)
+    else:
+        perm = infer_var_export_perm(in_var, fallback_ndim=ndim)
+
+    if perm is None or len(perm) != ndim or sorted(perm) != list(range(ndim)):
+        return None
+    return perm
+
+
 def LpNormalization_forward(
     op: Operation, values: List[torch.Tensor], ctx: TorchBackendContext = None, **kwargs
 ) -> torch.Tensor:
     ASSERT_NUM_OF_INPUT(op=op, values=values, min_num_of_input=1, max_num_of_input=1)
+    values = VALUE_TO_EXECUTING_DEVICE(op=op, ctx=ctx, values=values)
     [x] = values
     axis = GET_ATTRIBUTE_FROM_OPERATION(op=op, attribute='axis', default=-1)
     p = GET_ATTRIBUTE_FROM_OPERATION(op=op, attribute='p', default=2)
-    return F.normalize(x, p=p, dim=axis)
+
+    quant = _lpnorm_quantization(op)
+    if quant is None or x.ndim == 0 or p not in (1, 2):
+        return F.normalize(x, p=p, dim=axis)
+
+    pos_axis = axis + x.ndim if axis < 0 else axis
+    if pos_axis < 0 or pos_axis >= x.ndim:
+        raise ValueError(f'LpNormalization {op.name}: axis={axis} out of range for rank {x.ndim}.')
+
+    bits = quant[0]
+    is_s3 = getattr(op, 'platform', None) in ESPDL_S3_PLATFORMS
+    min_shift = 8 if (is_s3 and bits == 8) else 0
+    perm = _lpnorm_export_perm(op, x.ndim, ctx) if is_s3 else None
+    with torch.no_grad():
+        if perm is not None and perm != list(range(x.ndim)):
+            from esp_ppq.parser.espdl.espdl_graph_utils import get_inverse_transpose
+
+            x_dev = x.permute(perm)
+            dev_axis = perm.index(pos_axis)
+            emulated = (
+                _lpnorm_integer(x_dev, int(p), dev_axis, quant, min_shift=min_shift, tile_shared_shift=is_s3)
+                .permute(get_inverse_transpose(perm))
+                .contiguous()
+            )
+        else:
+            emulated = _lpnorm_integer(x, int(p), pos_axis, quant, min_shift=min_shift, tile_shared_shift=is_s3)
+    if not (torch.is_grad_enabled() and x.requires_grad):
+        return emulated
+    reference = F.normalize(x, p=p, dim=axis)
+    return ste_keep_emulated_forward(emulated, reference)
 
 
 DEFAULT_BACKEND_TABLE = {

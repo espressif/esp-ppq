@@ -1,15 +1,17 @@
-from typing import Any, List
+from typing import Any, Dict, List, Optional
 
 import torch
 
 from esp_ppq.core import TargetPlatform
-from esp_ppq.IR import Operation
+from esp_ppq.IR import BaseGraph, Operation
 from esp_ppq.IR.quantize import QuantableOperation
 
 
 class TorchBackendContext:
-    def __init__(self, executing_device: str) -> None:
+    def __init__(self, executing_device: str, graph: Optional[BaseGraph] = None) -> None:
         self.executing_device = executing_device
+        self.graph = graph
+        self.export_perms: Optional[Dict[str, List[int]]] = None
 
 
 def ASSERT_NUM_OF_INPUT(
