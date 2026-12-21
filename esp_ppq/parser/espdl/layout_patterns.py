@@ -1,5 +1,6 @@
 import bisect
-from typing import List
+from collections import deque
+from typing import Dict, List, Optional
 
 import numpy as np
 import torch
@@ -667,3 +668,316 @@ def reset_graph_layout(graph: BaseGraph):
     pattern = FuseTransposePattern()
     for op in graph.topological_sort():
         pattern.export(op, graph)
+
+
+def _is_export_parameter(var: Variable) -> bool:
+    """Whether ``var`` is a parameter once ``EspdlExporter.prepare_graph`` converts Constant ops."""
+    return bool(var.is_parameter or (var.source_op is not None and var.source_op.type == "Constant"))
+
+
+def _export_param_value(var: Variable):
+    if var.value is not None:
+        return var.value
+    if var.source_op is not None and var.source_op.type == "Constant":
+        return var.source_op.attributes.get("value")
+    return None
+
+
+def _is_export_scalar_parameter(var: Variable) -> bool:
+    val = _export_param_value(var)
+    if val is not None:
+        if isinstance(val, torch.Tensor):
+            return val.numel() == 1
+        if isinstance(val, np.ndarray):
+            return val.size == 1
+        return np.asarray(val).size == 1
+    if var.shape is not None:
+        return all(dim == 1 for dim in var.shape)
+    return False
+
+
+def _infer_restore_origin(op: Operation, perms: Dict[str, List[int]]) -> None:
+    """Read-only counterpart of ``restore_origin_shape``."""
+    for var in op.inputs:
+        if _is_export_parameter(var):
+            continue
+        var_perm = perms.get(var.name)
+        default_perm = get_default_perm(var)
+        if not var_perm or var_perm == default_perm:
+            perms[var.name] = default_perm
+    for var in op.outputs:
+        perms[var.name] = get_default_perm(var)
+
+
+def _infer_op_export_perms(op: Operation, perms: Dict[str, List[int]]) -> None:
+    """Propagate layout perms for one op, mirroring ``reset_graph_layout`` without side effects."""
+    # EspdlExporter.prepare_graph converts Constant ops into parameter Variables
+    # and removes them before reset_graph_layout runs.
+    if op.type == "Constant":
+        return
+
+    if op.type in CONV_LAYOUT_OP_SET:
+        for var in op.inputs:
+            if _is_export_parameter(var):
+                continue
+            var_shape = var.shape
+            if not var_shape:
+                continue
+            if len(var_shape) == 4:
+                perm = [0, 2, 3, 1]
+            elif len(var_shape) == 3:
+                perm = [0, 2, 1]
+            else:
+                perm = get_default_perm(var)
+            if not perms.get(var.name):
+                perms[var.name] = perm
+
+        for var in op.outputs:
+            var_shape = var.shape
+            if not var_shape:
+                continue
+            if len(var_shape) == 4:
+                perm = [0, 2, 3, 1]
+            elif len(var_shape) == 3:
+                perm = [0, 2, 1]
+            else:
+                perm = get_default_perm(var)
+            perms[var.name] = perm
+        return
+
+    if op.type in PASSIVE_LAYOUT_OP_SET:
+        if not op.inputs or not op.outputs:
+            return
+        input1 = op.inputs[0]
+        var_perm = perms.get(input1.name)
+        if not var_perm:
+            var_perm = get_default_perm(input1)
+            if var_perm:
+                perms[input1.name] = var_perm
+        perms[op.outputs[0].name] = list(var_perm) if var_perm else get_default_perm(op.outputs[0])
+        return
+
+    if op.type in ADD_LIKE_OP_SET:
+        if not op.inputs or not op.outputs or not op.outputs[0].shape:
+            _infer_restore_origin(op, perms)
+            return
+        output = op.outputs[0]
+        out_ndim = len(output.shape)
+
+        act_perms: List[List[int]] = []
+        param_inputs: List[Variable] = []
+        for inp in op.inputs:
+            if _is_export_parameter(inp):
+                param_inputs.append(inp)
+            else:
+                perm = perms.get(inp.name)
+                if perm is None:
+                    perm = get_default_perm(inp)
+                    perms[inp.name] = perm
+                act_perms.append(perm)
+
+        if not act_perms or any(len(perm) != out_ndim for perm in act_perms):
+            _infer_restore_origin(op, perms)
+            return
+
+        target_perm = act_perms[0]
+        for perm in act_perms[1:]:
+            target_perm = BypassAddLikePattern._choose_target_perm(target_perm, perm, out_ndim)
+
+        default_out = get_default_perm(output)
+        if any(target_perm != default_out and not _is_export_scalar_parameter(param) for param in param_inputs):
+            _infer_restore_origin(op, perms)
+            return
+
+        perms[output.name] = list(target_perm)
+        return
+
+    if op.type in AXIS_TRANSFORM_OP_SET:
+        if not op.inputs:
+            return
+        inp = op.inputs[0]
+        var_perm = perms.get(inp.name)
+        default_in = get_default_perm(inp)
+        if not var_perm or var_perm == default_in:
+            var_perm = default_in
+            perms[inp.name] = var_perm
+
+        out_var_perm = list(var_perm)
+        if op.type in REDUCE_OP_SET:
+            keepdims = op.attributes.get("keepdims", 1)
+            if keepdims == 0:
+                raw_axes = None
+                if len(op.inputs) > 1:
+                    axes_val = _export_param_value(op.inputs[1])
+                    if axes_val is not None:
+                        axes_t = convert_any_to_torch_tensor(axes_val, dtype=torch.int64).reshape(-1)
+                        if axes_t.numel() > 0:
+                            raw_axes = [int(a) for a in axes_t.tolist()]
+                if raw_axes is None and "axes" in op.attributes and op.attributes["axes"] is not None:
+                    raw_axes = [int(a) for a in op.attributes["axes"]]
+
+                if raw_axes and var_perm:
+                    rank = len(var_perm)
+                    reduce_axes_list = sorted(
+                        {var_perm.index((axis + rank) % rank) for axis in raw_axes},
+                        reverse=True,
+                    )
+                    for axis in reduce_axes_list:
+                        remove_axis = out_var_perm.pop(axis)
+                        for i in range(len(out_var_perm)):
+                            if out_var_perm[i] > remove_axis:
+                                out_var_perm[i] -= 1
+                    if len(out_var_perm) == 0:
+                        out_var_perm = [0]
+                else:
+                    noop_with_empty_axes = bool(op.attributes.get("noop_with_empty_axes", 0))
+                    if not noop_with_empty_axes:
+                        out_var_perm = [0]
+
+        for output in op.outputs:
+            perms[output.name] = list(out_var_perm)
+        return
+
+    if op.type == "Concat":
+        if not op.inputs or not op.outputs:
+            return
+        perm_dict = {}
+        for var in op.inputs:
+            var_perm = perms.get(var.name)
+            perm_str = str(var_perm)
+            if perm_str not in perm_dict:
+                perm_dict[perm_str] = var_perm
+
+        output_var = op.outputs[0]
+        if len(perm_dict) == 1:
+            var_perm = next(iter(perm_dict.values()))
+            if not var_perm:
+                _infer_restore_origin(op, perms)
+            else:
+                perms[output_var.name] = list(var_perm)
+        else:
+            _infer_restore_origin(op, perms)
+        return
+
+    if op.type == "Resize":
+        if not op.inputs or not op.outputs:
+            return
+        input_var = op.inputs[0]
+        input_shape = input_var.shape
+        if input_shape and len(input_shape) == 4:
+            perm = [0, 2, 3, 1]
+        elif input_shape and len(input_shape) == 3:
+            perm = [0, 2, 1]
+        else:
+            perm = None
+
+        if not perms.get(input_var.name) and perm is not None:
+            perms[input_var.name] = perm
+
+        for var in op.inputs[1:]:
+            if var:
+                perms[var.name] = get_default_perm(var)
+        perms[op.outputs[0].name] = list(perm) if perm is not None else get_default_perm(op.outputs[0])
+        return
+
+    if op.type == "Slice":
+        if not op.inputs or not op.outputs:
+            return
+        input_var = op.inputs[0]
+        var_perm = perms.get(input_var.name)
+        default_in = get_default_perm(input_var)
+        if not var_perm or var_perm == default_in:
+            perms[input_var.name] = default_in
+            perms[op.outputs[0].name] = get_default_perm(op.outputs[0])
+            return
+
+        axes_var = op.inputs[3] if op.num_of_input > 3 else None
+        if axes_var is None or not _is_export_parameter(axes_var) or _export_param_value(axes_var) is None:
+            _infer_restore_origin(op, perms)
+            return
+
+        perms[op.outputs[0].name] = list(var_perm)
+        return
+
+    _infer_restore_origin(op, perms)
+
+
+def _export_topological_sort(graph: BaseGraph) -> List[Operation]:
+    """Read-only topological order matching ``EspdlExporter.prepare_graph`` after Constant folding."""
+    ops = [op for op in graph.operations.values() if op.type != "Constant"]
+    if len(ops) == len(graph.operations):
+        return graph.topological_sort()
+
+    op_map = {op.name: op for op in ops}
+    num_of_inputs = {
+        op.name: sum(
+            1 for inp in op.inputs if inp is not None and inp.source_op is not None and inp.source_op.name in op_map
+        )
+        for op in ops
+    }
+    pop_list = deque(op_name for op_name, n_in in num_of_inputs.items() if n_in == 0)
+    sort_ret: List[Operation] = []
+    while pop_list:
+        op = op_map[pop_list.popleft()]
+        for out_var in op.outputs:
+            for post_op in out_var.dest_ops:
+                if post_op.name in num_of_inputs:
+                    num_of_inputs[post_op.name] -= 1
+                    if num_of_inputs[post_op.name] == 0:
+                        pop_list.append(post_op.name)
+        sort_ret.append(op)
+    if len(sort_ret) != len(ops):
+        return [op for op in graph.topological_sort() if op.type != "Constant"]
+    return sort_ret
+
+
+def infer_graph_export_perms(graph: BaseGraph) -> Dict[str, List[int]]:
+    """Read-only prediction of ``ExporterPatternInfo.var_permute`` for ``graph``.
+
+    Walks the Constant-folded topological order with the same layout
+    propagation rules as ``reset_graph_layout`` without mutating the graph
+    or touching the ``ExporterPatternInfo`` singleton.
+    """
+    perms: Dict[str, List[int]] = {}
+    for op in _export_topological_sort(graph):
+        _infer_op_export_perms(op, perms)
+    return perms
+
+
+def infer_var_export_perm(var: Variable, fallback_ndim: Optional[int] = None) -> List[int]:
+    """Read-only prediction of the layout perm ``reset_graph_layout`` assigns to ``var``.
+
+    Walks upstream ancestor operations in topological order without mutating
+    the graph or touching the ``ExporterPatternInfo`` singleton. When a full
+    ``BaseGraph`` is available (e.g. inside ``TorchExecutor``), prefer
+    ``infer_graph_export_perms`` so fanout from graph inputs follows the exact
+    topological sort order of ``reset_graph_layout``.
+    """
+    if var is None:
+        return list(range(fallback_ndim)) if fallback_ndim is not None else []
+
+    visited = set()
+    topo_ops: List[Operation] = []
+
+    def _collect(v: Variable) -> None:
+        src = v.source_op
+        if src is None or id(src) in visited:
+            return
+        visited.add(id(src))
+        for inp in src.inputs:
+            if inp is not None:
+                _collect(inp)
+        topo_ops.append(src)
+
+    _collect(var)
+    perms: Dict[str, List[int]] = {}
+    for op in topo_ops:
+        _infer_op_export_perms(op, perms)
+
+    perm = perms.get(var.name)
+    if perm:
+        return list(perm)
+    default_perm = get_default_perm(var)
+    if default_perm:
+        return default_perm
+    return list(range(fallback_ndim)) if fallback_ndim is not None else []

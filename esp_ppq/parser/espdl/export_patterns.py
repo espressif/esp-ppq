@@ -289,6 +289,13 @@ def _activation_quant_bits(op: QuantableOperation) -> int:
             continue
         if op.type == "GRU" and index in _GRU_ACTIVATION_WIDTH_EXCEPTION_INPUTS:
             continue
+        if op.type == "RMSNormalization" and index == 1 and var.is_parameter:
+            if cfg.can_export(True) and cfg.state != QuantizationStates.FP32 and int(cfg.num_of_bits) != out_bits:
+                raise ValueError(
+                    f"{op.type} {op.name} on esp-dl requires quantized scale to match activation bit width "
+                    f"({out_bits}), got scale {int(cfg.num_of_bits)}."
+                )
+            continue
         if var.is_parameter or in_cfg.state == QuantizationStates.FP32:
             continue
         in_bits = int(in_cfg.num_of_bits)
@@ -332,8 +339,8 @@ def _layernorm_device_quant_type(op: Operation):
                 "or keep this op on an FP32 platform."
             )
         return None
-    accum_int32 = quant[2]
-    return EspQuantType.S8 if accum_int32 else EspQuantType.S16
+    bits = quant[2]
+    return EspQuantType.S8 if bits == 8 else EspQuantType.S16
 
 
 class InsertQuantTypePattern(OperationExporter):

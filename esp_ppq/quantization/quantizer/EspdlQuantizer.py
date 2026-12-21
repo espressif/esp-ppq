@@ -220,9 +220,6 @@ class BaseEspdlQuantizer(BaseQuantizer):
 
             if operation.num_of_output == 3:
                 _apply_bit_width(base_quant_config.output_quantization_config[2], 16)
-        elif operation.type == "RMSNormalization":
-            if operation.num_of_input > 1:
-                base_quant_config.input_quantization_config[1].state = QuantizationStates.FP32
         elif operation.type in {"Softmax", "LogSoftmax"}:
             base_quant_config.output_quantization_config[0].state = QuantizationStates.FP32
         elif operation.type == "TopK":
