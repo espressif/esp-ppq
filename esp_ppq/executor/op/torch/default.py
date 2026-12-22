@@ -10,7 +10,6 @@ from torch import _VF
 
 from esp_ppq.core import (
     ESPDL_QUANT_PLATFORMS,
-    ESPDL_S3_PLATFORMS,
     GRU_FLATTEN_WEIGHT_ATTRIB,
     LSTM_FLATTEN_WEIGHT_ATTRIB,
     DataType,
@@ -3029,6 +3028,17 @@ def _int64_shift_and_round(value: torch.Tensor, shift: torch.Tensor, rounding: R
     return torch.where(shift == 0, value, shifted)
 
 
+def _int64_lshift_sat61(acc: torch.Tensor, lshift: torch.Tensor) -> torch.Tensor:
+    """Saturating int64 left shift by lshift in [0, 31] into [-2^61, +2^61] (matches esp-dl cold path)."""
+    limit_shift = 61 - lshift
+    hi_lim = (torch.ones_like(limit_shift) << limit_shift) - 1
+    lo_lim = -(torch.ones_like(limit_shift) << limit_shift)
+    sat_pos = torch.full_like(acc, 1 << 61)
+    sat_neg = torch.full_like(acc, -(1 << 61))
+    clamped = torch.where(acc > hi_lim, sat_pos, torch.where(acc < lo_lim, sat_neg, acc << lshift))
+    return torch.where(lshift > 0, clamped, acc)
+
+
 def _decompose_norm_gain(gain: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Decompose positive fp32 gain into 15-bit mantissa m_row in [16384, 32767] and unbiased exp e_gain."""
     bits_u32 = gain.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
@@ -3138,10 +3148,10 @@ def _layernorm_integer(
     c_mean = ppq_tensor_round(-mean_q * m_row.to(torch.float32), y_cfg.rounding).to(torch.int64)
 
     p = x_codes * m_row.unsqueeze(-1) + c_mean.unsqueeze(-1)
-    u = _int64_shift_and_round(p, s1.unsqueeze(-1), y_cfg.rounding).clamp(-32768, 32767)
+    u = _int64_shift_and_round(p, s1.unsqueeze(-1), y_cfg.rounding)
     acc = u * w_codes.unsqueeze(0)
     s2_col = s2.unsqueeze(-1)
-    acc = torch.where(s2_col < 0, acc << (-s2_col).clamp(min=0), acc)
+    acc = _int64_lshift_sat61(acc, (-s2_col).clamp(min=0))
 
     if has_bias:
         delta_b = s2_col.clamp(min=0) + e_b_minus_y
@@ -3386,10 +3396,10 @@ def _rmsnorm_integer(
     s2 = torch.where(neg_total, s_total.clamp(min=-31), s2_pos)
 
     p = x_codes * m_row.unsqueeze(-1)
-    u = _int64_shift_and_round(p, s1.unsqueeze(-1), y_cfg.rounding).clamp(-32768, 32767)
+    u = _int64_shift_and_round(p, s1.unsqueeze(-1), y_cfg.rounding)
     acc = u * w_codes.unsqueeze(0)
     s2_col = s2.unsqueeze(-1)
-    acc = torch.where(s2_col < 0, acc << (-s2_col).clamp(min=0), acc)
+    acc = _int64_lshift_sat61(acc, (-s2_col).clamp(min=0))
     y_codes = _int64_shift_and_round(acc, s2_col.clamp(min=0), y_cfg.rounding).clamp(
         int(y_cfg.quant_min), int(y_cfg.quant_max)
     )
@@ -5167,8 +5177,8 @@ def _lpnorm_quantization(op: Operation) -> Optional[Tuple[int, float, float, lis
     return None
 
 
-def _decompose_lpnorm_scale(g: torch.Tensor, min_shift: int) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Decompose positive fp32 gain g into 15-bit m in [16384, 32767] and shift in [min_shift, 31]."""
+def _decompose_lpnorm_scale(g: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Decompose positive fp32 gain g into 15-bit m in [16384, 32767] and shift in [0, 31]."""
     bits_u32 = g.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
     abs_bits = bits_u32 & 0x7FFFFFFF
     invalid = ((bits_u32 & 0x80000000) != 0) | (abs_bits == 0) | (abs_bits > 0x7F800000)
@@ -5181,15 +5191,14 @@ def _decompose_lpnorm_scale(g: torch.Tensor, min_shift: int) -> Tuple[torch.Tens
     exp_ieee = torch.where(overflow, exp_ieee + 1, exp_ieee)
 
     shift = 141 - exp_ieee
-    too_small = shift < min_shift
+    too_small = shift < 0
     m_row = torch.where(too_small, torch.full_like(m_row, 32767), m_row)
-    shift = torch.where(too_small, torch.full_like(shift, min_shift), shift)
-    shift = shift.clamp(max=31)
+    shift = shift.clamp(min=0, max=31)
 
     m_row = torch.where(is_inf, torch.full_like(m_row, 32767), m_row)
-    shift = torch.where(is_inf, torch.full_like(shift, min_shift), shift)
+    shift = torch.where(is_inf, torch.zeros_like(shift), shift)
     m_row = torch.where(invalid, torch.zeros_like(m_row), m_row)
-    shift = torch.where(invalid, torch.full_like(shift, min_shift), shift)
+    shift = torch.where(invalid, torch.zeros_like(shift), shift)
     return m_row, shift
 
 
@@ -5198,11 +5207,9 @@ def _lpnorm_integer(
     p: int,
     pos_axis: int,
     quant: Tuple[int, float, float, list],
-    min_shift: int,
-    tile_shared_shift: bool = False,
 ) -> torch.Tensor:
-    """Device fixed-point emulator matching esp-dl dl_lpnorm_c.cpp / P4 / S3 kernels."""
-    bits, x_scale, y_scale, configs = quant
+    """Device fixed-point emulator matching esp-dl dl_lpnorm_c.cpp / P4 / S3 per-channel shift kernels."""
+    _, x_scale, y_scale, configs = quant
     x_cfg, y_cfg = configs
     orig_shape = x.shape
     orig_dtype = x.dtype
@@ -5231,73 +5238,18 @@ def _lpnorm_integer(
     safe_norm = torch.where(nz, norm, torch.ones_like(norm))
     g = torch.where(nz, out_scale_t / safe_norm, torch.zeros_like(norm))
 
-    m_c, s_c = _decompose_lpnorm_scale(g, min_shift)
+    # All targets (ESP32-P4/S31, ESP32-S3, and generic C) use exact per-channel shifts
+    # (S3 s8 internally uses min_shift=8 in PIE QACC, which is 0-LSB identical to min_shift=0
+    # after int8 saturation because g >= 128 saturates every non-zero int8 input).
+    m_c, s_c = _decompose_lpnorm_scale(g)
     m_c = torch.where(nz, m_c, torch.zeros_like(m_c))
-    s_c = torch.where(nz, s_c, torch.full_like(s_c, 31))
+    s_eff = torch.where(nz, s_c, torch.zeros_like(s_c))
 
-    if inner_stride == 1 or not tile_shared_shift:
-        # Per-channel shift path: InnerReduce on all targets, and InnerKeep on ESP32-P4/S31
-        # (ESP.SRCMB.*.Q.QACC) and generic C (dl_lpnorm_c.cpp).
-        s_eff = torch.where(nz, s_c, torch.full_like(s_c, min_shift))
-        prod = x_codes * m_c.unsqueeze(1)
-        y_codes = _int64_shift_and_round(prod, s_eff.unsqueeze(1), y_cfg.rounding).clamp(
-            int(y_cfg.quant_min), int(y_cfg.quant_max)
-        )
-        return (y_codes.to(torch.float32) * y_scale_t).reshape(orig_shape).to(dtype=orig_dtype)
-
-    # ESP32-S3 (TIE728) InnerKeep path: lacks per-lane Q.QACC shift -> 16B-lane tile shift alignment
-    # (s8 -> 16 lanes, s16 -> 8 lanes).
-    tile_w = 16 if bits == 8 else 8
-    pad = (-inner_stride) % tile_w
-    if pad > 0:
-        m_pad = F.pad(m_c, (0, pad), value=0)
-        s_pad = F.pad(s_c, (0, pad), value=31)
-    else:
-        m_pad = m_c
-        s_pad = s_c
-
-    num_tiles = (inner_stride + pad) // tile_w
-    m_tiles = m_pad.reshape(outer_num, num_tiles, tile_w)
-    s_tiles = s_pad.reshape(outer_num, num_tiles, tile_w)
-
-    s_tile = s_tiles.amin(dim=-1, keepdim=True).clamp(min=min_shift)
-    ds = s_tiles - s_tile
-    # TIE728 aligns m_tile using scalar round-half-up.
-    ds_clamped = ds.clamp(min=1, max=15)
-    m_aligned = (m_tiles + (torch.ones_like(ds_clamped) << (ds_clamped - 1))) >> ds_clamped
-    m_tiles = torch.where(
-        (m_tiles > 0) & (ds >= 16),
-        torch.zeros_like(m_tiles),
-        torch.where((m_tiles > 0) & (ds > 0), m_aligned, m_tiles),
-    )
-
-    m_final = m_tiles.reshape(outer_num, num_tiles * tile_w)[:, :inner_stride]
-    s_final = s_tile.expand(outer_num, num_tiles, tile_w).reshape(outer_num, num_tiles * tile_w)[:, :inner_stride]
-
-    prod = x_codes * m_final.unsqueeze(1)
-    y_codes = _int64_shift_and_round(prod, s_final.unsqueeze(1), y_cfg.rounding).clamp(
+    prod = x_codes * m_c.unsqueeze(1)
+    y_codes = _int64_shift_and_round(prod, s_eff.unsqueeze(1), y_cfg.rounding).clamp(
         int(y_cfg.quant_min), int(y_cfg.quant_max)
     )
     return (y_codes.to(torch.float32) * y_scale_t).reshape(orig_shape).to(dtype=orig_dtype)
-
-
-def _lpnorm_export_perm(op: Operation, ndim: int, ctx: Optional[TorchBackendContext]) -> Optional[List[int]]:
-    """Return the physical layout perm ESP-DL export applies to ``op``'s input."""
-    if not op.inputs:
-        return None
-    from esp_ppq.parser.espdl.layout_patterns import infer_graph_export_perms, infer_var_export_perm
-
-    in_var = op.inputs[0]
-    if ctx is not None and getattr(ctx, 'graph', None) is not None:
-        if getattr(ctx, 'export_perms', None) is None:
-            ctx.export_perms = infer_graph_export_perms(ctx.graph)
-        perm = ctx.export_perms.get(in_var.name)
-    else:
-        perm = infer_var_export_perm(in_var, fallback_ndim=ndim)
-
-    if perm is None or len(perm) != ndim or sorted(perm) != list(range(ndim)):
-        return None
-    return perm
 
 
 def LpNormalization_forward(
@@ -5317,23 +5269,8 @@ def LpNormalization_forward(
     if pos_axis < 0 or pos_axis >= x.ndim:
         raise ValueError(f'LpNormalization {op.name}: axis={axis} out of range for rank {x.ndim}.')
 
-    bits = quant[0]
-    is_s3 = getattr(op, 'platform', None) in ESPDL_S3_PLATFORMS
-    min_shift = 8 if (is_s3 and bits == 8) else 0
-    perm = _lpnorm_export_perm(op, x.ndim, ctx) if is_s3 else None
     with torch.no_grad():
-        if perm is not None and perm != list(range(x.ndim)):
-            from esp_ppq.parser.espdl.espdl_graph_utils import get_inverse_transpose
-
-            x_dev = x.permute(perm)
-            dev_axis = perm.index(pos_axis)
-            emulated = (
-                _lpnorm_integer(x_dev, int(p), dev_axis, quant, min_shift=min_shift, tile_shared_shift=is_s3)
-                .permute(get_inverse_transpose(perm))
-                .contiguous()
-            )
-        else:
-            emulated = _lpnorm_integer(x, int(p), pos_axis, quant, min_shift=min_shift, tile_shared_shift=is_s3)
+        emulated = _lpnorm_integer(x, int(p), pos_axis, quant)
     if not (torch.is_grad_enabled() and x.requires_grad):
         return emulated
     reference = F.normalize(x, p=p, dim=axis)

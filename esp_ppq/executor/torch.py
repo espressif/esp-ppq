@@ -287,7 +287,7 @@ class TorchExecutor(BaseGraphExecutor, torch.nn.Module):
         self._default_quant_fn = PPQuantFunction
         self._deployed = False
         self._device = device
-        self._executing_context = TorchBackendContext(executing_device=self._device, graph=graph)
+        self._executing_context = TorchBackendContext(executing_device=self._device)
         super().__init__(graph)
 
         self._runnable_graph = RunnableGraph(self._graph)
@@ -455,8 +455,6 @@ class TorchExecutor(BaseGraphExecutor, torch.nn.Module):
         output_names: List[str] = None,
         hooks: Dict[str, RuntimeHook] = None,
     ) -> List[torch.Tensor]:
-        self._executing_context.graph = self._graph
-        self._executing_context.export_perms = None
         # processing with different input format
         if isinstance(inputs, dict):
             # directly feed value into variables
@@ -641,9 +639,6 @@ class TorchExecutor(BaseGraphExecutor, torch.nn.Module):
 
     def load_graph(self, graph: BaseGraph) -> dict:
         super().load_graph(graph)
-        if hasattr(self, '_executing_context') and self._executing_context is not None:
-            self._executing_context.graph = self._graph
-            self._executing_context.export_perms = None
         self._deployed = False
         self._runnable_graph = RunnableGraph(self._graph)
         self._runnable_graph(GraphDeployCommand(device=self._device))
