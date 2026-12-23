@@ -2,10 +2,10 @@
 
 Verifies that esp-ppq's Norm forward emulators match esp-dl's C / ESP32-P4 /
 ESP32-S3 fixed-point kernels (rounding policies, 15-bit scale decomposition,
-s1/s2 allocation, Scheme-B LayerNorm bias shift paths, legacy RMSNorm FP32
-scale, S3 LpNorm s8 min_shift=8, S3 InnerKeep 16B-lane tile-shared shift vs
-P4/C per-channel shift, STE backward, export quant_type contracts, and fallback
-rules).
+s1/s2 allocation, Scheme-B LayerNorm bias shift paths, Stage-1 unclamped
+cold path and saturating s2 < 0 left-shift, legacy RMSNorm FP32 scale,
+unified P4/S3/C per-channel LpNorm shift and layout invariance, STE backward,
+export quant_type contracts, and fallback rules).
 """
 
 import math
@@ -39,11 +39,7 @@ from esp_ppq.IR import BaseGraph, QuantableOperation
 from esp_ppq.parser.espdl.espdl_graph_utils import get_inverse_transpose
 from esp_ppq.parser.espdl.espdl_typedef import EspQuantType, ExporterPatternInfo
 from esp_ppq.parser.espdl.export_patterns import InsertQuantTypePattern
-from esp_ppq.parser.espdl.layout_patterns import (
-    infer_graph_export_perms,
-    infer_var_export_perm,
-    reset_graph_layout,
-)
+from esp_ppq.parser.espdl.layout_patterns import reset_graph_layout
 from esp_ppq.quantization.quantizer.EspdlQuantizer import (
     EspdlCHPreInt16Quantizer,
     EspdlCInt16Quantizer,
@@ -125,6 +121,18 @@ def _clamp_int(val: int, lo: int, hi: int) -> int:
     return lo if val < lo else (hi if val > hi else val)
 
 
+def _lshift64_sat61_scalar(acc: int, lshift: int) -> int:
+    if lshift <= 0:
+        return acc
+    hi_lim = (1 << (61 - lshift)) - 1
+    lo_lim = -(1 << (61 - lshift))
+    if acc > hi_lim:
+        return 1 << 61
+    if acc < lo_lim:
+        return -(1 << 61)
+    return acc << lshift
+
+
 def _ref_rmsnorm_quant(
     x: torch.Tensor,
     scale: torch.Tensor,
@@ -199,10 +207,11 @@ def _ref_rmsnorm_quant(
 
         row = []
         for j in range(inner):
-            u = _clamp_int(_shift_round_scalar(x_codes[j] * m_row, s1, rounding), -32768, 32767)
+            u = _shift_round_scalar(x_codes[j] * m_row, s1, rounding)
             acc = u * w_codes[j]
             if s2 < 0:
-                y_code = _clamp_int(acc << (-s2), qmin, qmax)
+                acc = _lshift64_sat61_scalar(acc, -s2)
+                y_code = _clamp_int(acc, qmin, qmax)
             else:
                 y_code = _clamp_int(_shift_round_scalar(acc, s2, rounding), qmin, qmax)
             row.append(_f32(float(y_code) * _f32(y_scale)))
@@ -236,10 +245,9 @@ def _ref_lpnorm_quant(
     x_scale: float,
     y_scale: float,
     rounding: RoundingPolicy,
-    min_shift: int,
-    tile_shared_shift: bool = False,
+    min_shift: int = 0,
 ) -> torch.Tensor:
-    """Scalar reference directly mirroring esp-dl dl_lpnorm_c.cpp / P4 (per-channel) and S3 (tile-shared)."""
+    """Scalar reference directly mirroring esp-dl dl_lpnorm_c.cpp / P4 / S3 per-channel shift kernels."""
     qmin, qmax = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
     pos_axis = axis + x.ndim if axis < 0 else axis
     outer = math.prod(x.shape[:pos_axis]) if pos_axis > 0 else 1
@@ -261,58 +269,19 @@ def _ref_lpnorm_quant(
         for o in range(outer)
     ]
 
-    if inner == 1 or not tile_shared_shift:
-        for o in range(outer):
-            for c in range(inner):
-                acc = sum(
-                    abs(x_codes[o][r][c]) if p == 1 else x_codes[o][r][c] * x_codes[o][r][c] for r in range(reduce_len)
-                )
-                if acc == 0:
-                    continue
-                acc_f = _u64_to_f32_ref(acc)
-                norm = acc_f if p == 1 else _f32(math.sqrt(acc_f))
-                m_c, shift = _ref_decompose_lpnorm(_f32(out_scale / norm), min_shift)
-                for r in range(reduce_len):
-                    y_code = _clamp_int(_shift_round_scalar(x_codes[o][r][c] * m_c, shift, rounding), qmin, qmax)
-                    out[o, r, c] = _f32(float(y_code) * _f32(y_scale))
-    else:
-        tile_w = 16 if bits == 8 else 8
-        for o in range(outer):
-            for c0 in range(0, inner, tile_w):
-                tw = min(tile_w, inner - c0)
-                m_tile = [0] * tw
-                s_arr = [31] * tw
-                s_tile = 31
-                for c in range(tw):
-                    acc = sum(
-                        abs(x_codes[o][r][c0 + c]) if p == 1 else x_codes[o][r][c0 + c] * x_codes[o][r][c0 + c]
-                        for r in range(reduce_len)
-                    )
-                    if acc > 0:
-                        acc_f = _u64_to_f32_ref(acc)
-                        norm = acc_f if p == 1 else _f32(math.sqrt(acc_f))
-                        mc, sc = _ref_decompose_lpnorm(_f32(out_scale / norm), min_shift)
-                        m_tile[c] = mc
-                        s_arr[c] = sc
-                        if sc < s_tile:
-                            s_tile = sc
-                if s_tile < min_shift:
-                    s_tile = min_shift
-                for c in range(tw):
-                    if m_tile[c] > 0:
-                        ds = s_arr[c] - s_tile
-                        if ds >= 16:
-                            m_tile[c] = 0
-                        elif ds > 0:
-                            m_tile[c] = (m_tile[c] + (1 << (ds - 1))) >> ds
-                for r in range(reduce_len):
-                    for c in range(tw):
-                        y_code = _clamp_int(
-                            _shift_round_scalar(x_codes[o][r][c0 + c] * m_tile[c], s_tile, rounding),
-                            qmin,
-                            qmax,
-                        )
-                        out[o, r, c0 + c] = _f32(float(y_code) * _f32(y_scale))
+    for o in range(outer):
+        for c in range(inner):
+            acc = sum(
+                abs(x_codes[o][r][c]) if p == 1 else x_codes[o][r][c] * x_codes[o][r][c] for r in range(reduce_len)
+            )
+            if acc == 0:
+                continue
+            acc_f = _u64_to_f32_ref(acc)
+            norm = acc_f if p == 1 else _f32(math.sqrt(acc_f))
+            m_c, shift = _ref_decompose_lpnorm(_f32(out_scale / norm), min_shift)
+            for r in range(reduce_len):
+                y_code = _clamp_int(_shift_round_scalar(x_codes[o][r][c] * m_c, shift, rounding), qmin, qmax)
+                out[o, r, c] = _f32(float(y_code) * _f32(y_scale))
 
     return out.reshape(x.shape).to(dtype=x.dtype)
 
@@ -466,8 +435,7 @@ def test_rmsnorm_quantized_scale_matches_c_reference(platform, quantizer_cls, bi
 
 def test_rmsnorm_platform_rounding_distinguishes_p4_and_s3():
     """Find/verify a tie case where P4 half-even and S3 half-up produce distinct codes."""
-    # x_codes = [1, 1, 1, 1], w_codes = [1, 3, 5, 7], x_scale = w_scale = y_scale = 0.125.
-    # Let's use a seeded tensor with many rows so tie differences are guaranteed deterministically.
+    # Use a seeded tensor with many rows so tie differences are guaranteed deterministically.
     gen = torch.Generator().manual_seed(12345)
     x = torch.randn(32, 8, generator=gen) * 2.0
     w = torch.randn(8, generator=gen) * 1.5
@@ -655,17 +623,17 @@ def test_lpnorm_mixed_bitwidth_raises():
 
 @pytest.mark.parametrize('p', [1, 2])
 @pytest.mark.parametrize(
-    'platform,quantizer_cls,bits,rounding,min_shift',
+    'platform,quantizer_cls,bits,rounding',
     [
-        (TargetPlatform.ESPDL_INT8, EspdlQuantizer, 8, RoundingPolicy.ROUND_HALF_EVEN, 0),
-        (TargetPlatform.ESPDL_INT16, EspdlInt16Quantizer, 16, RoundingPolicy.ROUND_HALF_EVEN, 0),
-        (TargetPlatform.ESPDL_S3_INT8, EspdlS3Quantizer, 8, RoundingPolicy.ROUND_HALF_UP, 8),
-        (TargetPlatform.ESPDL_S3_INT16, EspdlS3Int16Quantizer, 16, RoundingPolicy.ROUND_HALF_UP, 0),
-        (TargetPlatform.ESPDL_C_INT8, EspdlCQuantizer, 8, RoundingPolicy.ROUND_HALF_UP, 0),
-        (TargetPlatform.ESPDL_C_INT16, EspdlCInt16Quantizer, 16, RoundingPolicy.ROUND_HALF_UP, 0),
+        (TargetPlatform.ESPDL_INT8, EspdlQuantizer, 8, RoundingPolicy.ROUND_HALF_EVEN),
+        (TargetPlatform.ESPDL_INT16, EspdlInt16Quantizer, 16, RoundingPolicy.ROUND_HALF_EVEN),
+        (TargetPlatform.ESPDL_S3_INT8, EspdlS3Quantizer, 8, RoundingPolicy.ROUND_HALF_UP),
+        (TargetPlatform.ESPDL_S3_INT16, EspdlS3Int16Quantizer, 16, RoundingPolicy.ROUND_HALF_UP),
+        (TargetPlatform.ESPDL_C_INT8, EspdlCQuantizer, 8, RoundingPolicy.ROUND_HALF_UP),
+        (TargetPlatform.ESPDL_C_INT16, EspdlCInt16Quantizer, 16, RoundingPolicy.ROUND_HALF_UP),
     ],
 )
-def test_lpnorm_inner_reduce_matches_c_reference(p, platform, quantizer_cls, bits, rounding, min_shift):
+def test_lpnorm_inner_reduce_matches_c_reference(p, platform, quantizer_cls, bits, rounding):
     gen = torch.Generator().manual_seed(99 + p)
     x = torch.randn(6, 7, generator=gen) * 2.0
     # Include an all-zero row to exercise acc == 0 handling.
@@ -673,21 +641,20 @@ def test_lpnorm_inner_reduce_matches_c_reference(p, platform, quantizer_cls, bit
     scales = (2.0**-4, 2.0**-7)
     op = _quantized_lpnorm(platform, quantizer_cls, x_shape=(6, 7), axis=-1, p=p, scales=scales)
     got = LpNormalization_forward(op, [x])
-    expected = _ref_lpnorm_quant(x, p, -1, bits, scales[0], scales[1], rounding, min_shift)
+    expected = _ref_lpnorm_quant(x, p, -1, bits, scales[0], scales[1], rounding)
     assert torch.equal(got, expected), (platform, p)
     assert torch.equal(got[2], torch.zeros(7))
 
 
-def test_lpnorm_s3_s8_min_shift_8_differs_from_c_s8_min_shift_0():
-    """Verify ESP32-S3 s8 uses tile-shared shift with min_shift=8 while P4/C use per-channel shift."""
-    # InnerKeep with two channels in one 16-lane tile (y_scale=2^-9 -> out_scale=512):
-    # - Channel 0: L1=1 -> g=512 -> shift=5 (clamped to min_shift=8 on S3, kept at 5 on P4/C).
+def test_lpnorm_s3_s8_per_channel_matches_c_and_min_shift_8_equivalence():
+    """Verify ESP32-S3 s8 matches C per-channel shift (0-LSB) and internal min_shift=8 == min_shift=0."""
+    # InnerKeep with two adjacent channels (y_scale=2^-9 -> out_scale=512):
+    # - Channel 0: L1=2 -> g=256 -> shift=6 (< 8; saturates every non-zero int8 input under both min_shift=0 and 8).
     # - Channel 1: 200 rows of code 120 -> L1=24000 -> g=512/24000=0.021333 -> m=22370, shift=20.
-    #   - Exact / P4 / C (per-channel shift): 120 * 22370 / 2^20 = 2.56 -> code 3.
-    #   - S3 (tile-shared s_tile=8, ds=12): m_aligned=(22370+2048)>>12=5 -> (120*5+128)>>8 = code 2.
-    #   - Unclamped tile-shared (min_shift=0, s_tile=5, ds=15): m_aligned=1 -> (120*1+16)>>5 = code 4.
+    #   All targets (P4/S3/C) use exact per-channel shift: 120 * 22370 / 2^20 = 2.56 -> code 3.
     x = torch.zeros(1, 200, 2)
     x[0, 0, 0] = 1.0
+    x[0, 1, 0] = -1.0
     x[0, :, 1] = 120.0
     scales = (1.0, 2.0**-9)
 
@@ -705,66 +672,53 @@ def test_lpnorm_s3_s8_min_shift_8_differs_from_c_s8_min_shift_0():
     got_c = LpNormalization_forward(op_c, [x])
     got_p4 = LpNormalization_forward(op_p4, [x])
 
-    ref_s3 = _ref_lpnorm_quant(
-        x, 1, 1, 8, scales[0], scales[1], RoundingPolicy.ROUND_HALF_UP, min_shift=8, tile_shared_shift=True
-    )
-    ref_s3_unclamped = _ref_lpnorm_quant(
-        x, 1, 1, 8, scales[0], scales[1], RoundingPolicy.ROUND_HALF_UP, min_shift=0, tile_shared_shift=True
-    )
-    ref_c = _ref_lpnorm_quant(
-        x, 1, 1, 8, scales[0], scales[1], RoundingPolicy.ROUND_HALF_UP, min_shift=0, tile_shared_shift=False
-    )
-    ref_p4 = _ref_lpnorm_quant(
-        x, 1, 1, 8, scales[0], scales[1], RoundingPolicy.ROUND_HALF_EVEN, min_shift=0, tile_shared_shift=False
-    )
-    assert torch.equal(got_s3, ref_s3)
+    ref_min8 = _ref_lpnorm_quant(x, 1, 1, 8, scales[0], scales[1], RoundingPolicy.ROUND_HALF_UP, min_shift=8)
+    ref_c = _ref_lpnorm_quant(x, 1, 1, 8, scales[0], scales[1], RoundingPolicy.ROUND_HALF_UP, min_shift=0)
+    ref_p4 = _ref_lpnorm_quant(x, 1, 1, 8, scales[0], scales[1], RoundingPolicy.ROUND_HALF_EVEN, min_shift=0)
+    assert torch.equal(ref_min8, ref_c)
+    assert torch.equal(got_s3, ref_c)
     assert torch.equal(got_c, ref_c)
     assert torch.equal(got_p4, ref_p4)
-    # Verify distinct results across all 3 modes: unclamped tile (4), S3 min_shift=8 tile (2), P4/C per-channel (3).
-    assert torch.equal(ref_s3_unclamped[0, :, 1], torch.full((200,), 4.0 * scales[1]))
-    assert torch.equal(got_s3[0, :, 1], torch.full((200,), 2.0 * scales[1]))
-    assert torch.equal(got_c[0, :, 1], torch.full((200,), 3.0 * scales[1]))
-    assert torch.equal(got_p4[0, :, 1], torch.full((200,), 3.0 * scales[1]))
-    assert not torch.equal(got_s3, got_c)
+    assert torch.equal(got_s3, got_c)
+    assert torch.equal(got_s3[0, :, 1], torch.full((200,), 3.0 * scales[1]))
+    assert got_s3[0, 0, 0].item() == pytest.approx(127.0 * scales[1])
+    assert got_s3[0, 1, 0].item() == pytest.approx(-128.0 * scales[1])
 
 
 @pytest.mark.parametrize('p', [1, 2])
 @pytest.mark.parametrize(
-    'platform,quantizer_cls,bits,rounding,min_shift,tile_shared_shift',
+    'platform,quantizer_cls,bits,rounding',
     [
-        (TargetPlatform.ESPDL_INT8, EspdlQuantizer, 8, RoundingPolicy.ROUND_HALF_EVEN, 0, False),
-        (TargetPlatform.ESPDL_INT16, EspdlInt16Quantizer, 16, RoundingPolicy.ROUND_HALF_EVEN, 0, False),
-        (TargetPlatform.ESPDL_S3_INT8, EspdlS3Quantizer, 8, RoundingPolicy.ROUND_HALF_UP, 8, True),
-        (TargetPlatform.ESPDL_S3_INT16, EspdlS3Int16Quantizer, 16, RoundingPolicy.ROUND_HALF_UP, 0, True),
-        (TargetPlatform.ESPDL_C_INT8, EspdlCQuantizer, 8, RoundingPolicy.ROUND_HALF_UP, 0, False),
-        (TargetPlatform.ESPDL_C_INT16, EspdlCInt16Quantizer, 16, RoundingPolicy.ROUND_HALF_UP, 0, False),
+        (TargetPlatform.ESPDL_INT8, EspdlQuantizer, 8, RoundingPolicy.ROUND_HALF_EVEN),
+        (TargetPlatform.ESPDL_INT16, EspdlInt16Quantizer, 16, RoundingPolicy.ROUND_HALF_EVEN),
+        (TargetPlatform.ESPDL_S3_INT8, EspdlS3Quantizer, 8, RoundingPolicy.ROUND_HALF_UP),
+        (TargetPlatform.ESPDL_S3_INT16, EspdlS3Int16Quantizer, 16, RoundingPolicy.ROUND_HALF_UP),
+        (TargetPlatform.ESPDL_C_INT8, EspdlCQuantizer, 8, RoundingPolicy.ROUND_HALF_UP),
+        (TargetPlatform.ESPDL_C_INT16, EspdlCInt16Quantizer, 16, RoundingPolicy.ROUND_HALF_UP),
     ],
 )
-def test_lpnorm_inner_keep_matches_reference(p, platform, quantizer_cls, bits, rounding, min_shift, tile_shared_shift):
+def test_lpnorm_inner_keep_matches_reference(p, platform, quantizer_cls, bits, rounding):
     gen = torch.Generator().manual_seed(2026 + p)
-    # inner_stride = 20 exercises full + tail tiles on S3 (tile=16/8) and per-channel shifts on P4/C.
+    # inner_stride = 20 exercises InnerKeep tail lanes with exact per-channel shifts on all platforms.
     x = torch.randn(2, 4, 20, generator=gen) * 2.0
-    # Make channel 0 tiny and channel 1 large so ds > 0 (tile-shared on S3, per-channel on P4/C); zero out channel 17.
+    # Make channel 0 tiny and channel 1 large so adjacent channels span distinct shifts; zero out channel 17.
     x[:, :, 0] *= 0.05
     x[:, :, 17].zero_()
     scales = (2.0**-5, 2.0**-7)
 
     op = _quantized_lpnorm(platform, quantizer_cls, x_shape=(2, 4, 20), axis=1, p=p, scales=scales)
     got = LpNormalization_forward(op, [x])
-    expected = _ref_lpnorm_quant(
-        x, p, 1, bits, scales[0], scales[1], rounding, min_shift, tile_shared_shift=tile_shared_shift
-    )
+    expected = _ref_lpnorm_quant(x, p, 1, bits, scales[0], scales[1], rounding)
     assert torch.equal(got, expected), (platform, p)
     assert torch.equal(got[:, :, 17], torch.zeros(2, 4))
 
 
-def test_lpnorm_inner_keep_s16_8lane_tile_and_ds_ge_16_zeroing():
-    """Guard S3 8-lane tile ds >= 16 zeroing vs P4/C per-channel shift precision (no B-03)."""
+def test_lpnorm_inner_keep_s16_ds_ge_16_preserved_all_platforms():
+    """Verify P4, S3, and C all preserve full 15-bit per-channel precision when ds >= 16 (B-03 fixed)."""
     # Shape (1, 2, 16), axis=1, p=1, s16:
-    # Tile 0 = channels 0..7, Tile 1 = channels 8..15.
     # Channel 0: tiny norm (code [1, 0] -> L1=1) -> smallest shift s_0.
-    # Channel 1: huge norm (codes [32767, 32767] -> L1=65534) -> s_1 - s_0 = 16 -> zeroed on S3 only!
-    # Channel 8: same huge norm (codes [32767, 32767]) in Tile 1 -> non-zero on all platforms.
+    # Channel 1: huge norm (codes [32767, 32767] -> L1=65534) -> s_1 - s_0 = 16 -> preserved (~0.5) on all targets!
+    # Channel 8: same huge norm (codes [32767, 32767]) -> preserved (~0.5) on all targets.
     x_scale = 1.0
     y_scale = 2.0**-14
     x = torch.zeros(1, 2, 16)
@@ -774,24 +728,16 @@ def test_lpnorm_inner_keep_s16_8lane_tile_and_ds_ge_16_zeroing():
     x[0, 0, 8] = 32767.0
     x[0, 1, 8] = 32767.0
 
-    for platform, quantizer_cls, rounding, tile_shared in (
-        (TargetPlatform.ESPDL_INT16, EspdlInt16Quantizer, RoundingPolicy.ROUND_HALF_EVEN, False),
-        (TargetPlatform.ESPDL_S3_INT16, EspdlS3Int16Quantizer, RoundingPolicy.ROUND_HALF_UP, True),
-        (TargetPlatform.ESPDL_C_INT16, EspdlCInt16Quantizer, RoundingPolicy.ROUND_HALF_UP, False),
+    for platform, quantizer_cls, rounding in (
+        (TargetPlatform.ESPDL_INT16, EspdlInt16Quantizer, RoundingPolicy.ROUND_HALF_EVEN),
+        (TargetPlatform.ESPDL_S3_INT16, EspdlS3Int16Quantizer, RoundingPolicy.ROUND_HALF_UP),
+        (TargetPlatform.ESPDL_C_INT16, EspdlCInt16Quantizer, RoundingPolicy.ROUND_HALF_UP),
     ):
         op = _quantized_lpnorm(platform, quantizer_cls, x_shape=(1, 2, 16), axis=1, p=1, scales=(x_scale, y_scale))
         got = LpNormalization_forward(op, [x])
-        expected = _ref_lpnorm_quant(
-            x, 1, 1, 16, x_scale, y_scale, rounding, min_shift=0, tile_shared_shift=tile_shared
-        )
+        expected = _ref_lpnorm_quant(x, 1, 1, 16, x_scale, y_scale, rounding)
         assert torch.equal(got, expected), platform
-        if tile_shared:
-            # S3 TIE728 zeroes Channel 1 (ds >= 16 sharing Tile 0 with Channel 0).
-            assert torch.equal(got[0, :, 1], torch.zeros(2)), platform
-        else:
-            # P4 (ESP.SRCMB.S16.Q.QACC) and C preserve full 15-bit per-channel precision (~0.5).
-            assert got[0, 0, 1].item() > 0.49, platform
-        # Channel 8 sits in Tile 1 (8-lane s16 tile), so it keeps ~0.5 on every platform.
+        assert got[0, 0, 1].item() > 0.49, platform
         assert got[0, 0, 8].item() > 0.49, platform
 
 
@@ -973,10 +919,10 @@ def _ref_layernorm_scheme_b(
 
         row = []
         for j in range(n):
-            u = _clamp_int(_shift_round_scalar(x_codes[j] * m_row + c_mean, s1, rounding), -32768, 32767)
+            u = _shift_round_scalar(x_codes[j] * m_row + c_mean, s1, rounding)
             acc = u * w_codes[j]
             if s2 < 0:
-                acc <<= -s2
+                acc = _lshift64_sat61_scalar(acc, -s2)
             if b_codes is not None:
                 if delta_b >= 0:
                     acc += b_codes[j] << min(delta_b, 47)
@@ -1072,6 +1018,85 @@ def test_layernorm_scheme_b_extreme_delta_b_paths(b_exp, platform, quantizer_cls
     got = LayerNorm_forward(op, [x, w, b])
     expected = _ref_layernorm_scheme_b(x, w, b, 1e-5, bits, scales[0], scales[1], scales[2], scales[3], rounding)
     assert torch.equal(got, expected), (platform, b_exp)
+
+
+@pytest.mark.parametrize('n', [512, 1024])
+@pytest.mark.parametrize(
+    'platform,quantizer_cls,bits,rounding',
+    [
+        (TargetPlatform.ESPDL_INT8, EspdlQuantizer, 8, RoundingPolicy.ROUND_HALF_EVEN),
+        (TargetPlatform.ESPDL_INT16, EspdlInt16Quantizer, 16, RoundingPolicy.ROUND_HALF_EVEN),
+        (TargetPlatform.ESPDL_S3_INT8, EspdlS3Quantizer, 8, RoundingPolicy.ROUND_HALF_UP),
+        (TargetPlatform.ESPDL_S3_INT16, EspdlS3Int16Quantizer, 16, RoundingPolicy.ROUND_HALF_UP),
+    ],
+)
+def test_norm_stage1_unclamped_extreme_outlier_b02(n, platform, quantizer_cls, bits, rounding):
+    """B-02: single-element spike with |z| > 16 (sqrt(n-1) ~ 22.6 / 32) must NOT clamp at +-16 sigma."""
+    x = torch.zeros(2, n)
+    x[0, 0] = 64.0 if bits == 8 else 16000.0
+    x[1, n - 1] = -64.0 if bits == 8 else -16000.0
+    w = torch.full((n,), 1.0)
+    b = torch.full((n,), 0.25)
+
+    # LayerNorm: y_scale = 0.5 (s8) / 2^-8 (s16) so ~22.6 or ~32 fits cleanly without output saturation.
+    x_s = 1.0
+    w_s = 2.0**-4 if bits == 8 else 2.0**-10
+    b_s = 2.0**-4 if bits == 8 else 2.0**-10
+    y_s = 0.5 if bits == 8 else 2.0**-8
+    ln_op = _quantized_layernorm_emul(platform, quantizer_cls, (2, n), (x_s, w_s, b_s, y_s), has_bias=True, eps=1e-5)
+    got_ln = LayerNorm_forward(ln_op, [x, w, b])
+    ref_ln = _ref_layernorm_scheme_b(x, w, b, 1e-5, bits, x_s, w_s, b_s, y_s, rounding)
+    assert torch.equal(got_ln, ref_ln)
+    fp_ln = torch.nn.functional.layer_norm(x, (n,), w, b, 1e-5)
+    assert abs(got_ln[0, 0].item() - fp_ln[0, 0].item()) <= 2.0 * y_s
+    assert abs(got_ln[1, n - 1].item() - fp_ln[1, n - 1].item()) <= 2.0 * y_s
+    assert got_ln[0, 0].item() > 20.0  # proves no +-16 sigma Stage-1 clamp
+
+    # RMSNorm: same extreme spike with |x| / RMS = sqrt(n) ~ 22.6 / 32.
+    rms_op = _quantized_rmsnorm(
+        platform, quantizer_cls, x_shape=(2, n), scale_shape=(n,), axis=-1, eps=1e-5, scales=(x_s, w_s, y_s)
+    )
+    got_rms = RMSNormalization_forward(rms_op, [x, w])
+    ref_rms = _ref_rmsnorm_quant(x, w, 1e-5, -1, bits, x_s, w_s, y_s, rounding)
+    assert torch.equal(got_rms, ref_rms)
+    fp_rms = _rmsnorm_torch(x, w, 1e-5, 1, 1)
+    assert abs(got_rms[0, 0].item() - fp_rms[0, 0].item()) <= 2.0 * y_s
+    assert abs(got_rms[1, n - 1].item() - fp_rms[1, n - 1].item()) <= 2.0 * y_s
+    assert got_rms[0, 0].item() > 20.0
+
+
+def test_norm_neg_s2_lshift_sat61_no_int64_wrap():
+    """Verify saturating s2 < 0 left shift (_int64_lshift_sat61) prevents signed int64 wrap at s2 = -31."""
+    n = 1024
+    x = torch.zeros(1, n)
+    x[0, 0] = 16000.0
+    w = torch.full((n,), 32767.0)
+    y_scale = 2.0**-55
+
+    # RMSNorm: (e_x, e_w, e_y) = (0, 0, -55) gives e_rms=-8, s_total=-32 -> s2=-31,
+    # acc0 = u0 * w = 8,795,711,344,000 (~2^43). Raw int64 << 31 wraps negative (-8.2e17 -> code -32768);
+    # _int64_lshift_sat61 clamps to +2^61 -> code +32767.
+    scales_rms = (1.0, 1.0, y_scale)
+    rms_op = _quantized_rmsnorm(
+        TargetPlatform.ESPDL_INT16, EspdlInt16Quantizer, x_shape=(1, n), scale_shape=(n,), scales=scales_rms
+    )
+    got_rms = RMSNormalization_forward(rms_op, [x, w])
+    ref_rms = _ref_rmsnorm_quant(x, w, 1e-5, -1, 16, *scales_rms, RoundingPolicy.ROUND_HALF_EVEN)
+    assert torch.equal(got_rms, ref_rms)
+    assert round((got_rms[0, 0] / y_scale).item()) == 32767
+    assert got_rms[0, 1].item() == 0.0
+
+    # LayerNorm: (e_x, e_w, e_b, e_y) = (0, 0, -9, -55) gives s2=-31, delta_b=46.
+    # _int64_lshift_sat61 saturates acc0 << 31 to +2^61, which cancels b_q << 46 = -32768 << 46 = -2^61
+    # to exact code 0 (legacy Stage-1 int16 clamp yields -32768; raw int64 << 31 wraps positive to +32767).
+    b = torch.full((n,), -32768.0 * (2.0**-9))
+    scales_ln = (1.0, 1.0, 2.0**-9, y_scale)
+    ln_op = _quantized_layernorm_emul(TargetPlatform.ESPDL_INT16, EspdlInt16Quantizer, (1, n), scales_ln, has_bias=True)
+    got_ln = LayerNorm_forward(ln_op, [x, w, b])
+    ref_ln = _ref_layernorm_scheme_b(x, w, b, 1e-5, 16, *scales_ln, RoundingPolicy.ROUND_HALF_EVEN)
+    assert torch.equal(got_ln, ref_ln)
+    assert round((got_ln[0, 0] / y_scale).item()) == 0
+    assert round((got_ln[0, 1] / y_scale).item()) == -32768
 
 
 def _quantized_layernorm_4d(platform, quantizer_cls, has_bias=True, scales=None):
@@ -1554,13 +1579,10 @@ def _actual_exported_layout(graph: BaseGraph, op_name: str):
 
 
 def test_lpnorm_after_conv2d_matches_exported_nhwc_inner_reduce():
-    """CB-01 regression: S3 Conv2d -> LpNorm(axis=1, p=1, int16) runs InnerReduce in NHWC on device."""
-    # Shape (1, 4, 3, 5), axis=1, p=1, int16 on S3 (tile-shared shift), x_scale=1.0, y_scale=2^-4:
+    """Verify S3 Conv2d -> LpNorm(axis=1, p=1, int16) is 0-LSB layout-invariant (NCHW == NHWC)."""
+    # Shape (1, 4, 3, 5), axis=1, p=1, int16 on S3, x_scale=1.0, y_scale=2^-4:
     # - Pixel (0, 0) has L1 = 1 -> tiny shift; pixel (0, 1) has [16384]*4 -> L1 = 65536 (ds >= 16).
-    # - Under NCHW InnerKeep (inner_stride=15), pixel (0, 1) shares an 8-lane s16 tile with (0, 0)
-    #   and gets zeroed to [0, 0, 0, 0] on S3.
-    # - After AxisTransformPattern exports NHWC with axis=3, device runs InnerReduce (inner_stride=1),
-    #   so pixel (0, 1) produces code [4, 4, 4, 4] (value [0.25]*4).
+    # - Both NCHW InnerKeep (exact per-channel shift on S3) and NHWC InnerReduce produce code [4, 4, 4, 4].
     x_scale = 1.0
     y_scale = 2.0**-4
     x = torch.zeros(1, 4, 3, 5, dtype=torch.float32)
@@ -1580,10 +1602,8 @@ def test_lpnorm_after_conv2d_matches_exported_nhwc_inner_reduce():
     exported_perm, exported_axis = _actual_exported_layout(graph, 'lpnorm')
     assert exported_perm == [0, 2, 3, 1]
     assert exported_axis == 3
-    assert infer_var_export_perm(lp_qop.inputs[0]) == [0, 2, 3, 1]
-    assert infer_graph_export_perms(graph)['conv_out'] == [0, 2, 3, 1]
 
-    # Reference on the exact NHWC tensor & axis that esp-dl executes on device.
+    # Reference on both NHWC (exported) and NCHW must be 0-LSB identical.
     expected_nhwc = _ref_lpnorm_quant(
         x.permute(exported_perm),
         p=1,
@@ -1592,12 +1612,9 @@ def test_lpnorm_after_conv2d_matches_exported_nhwc_inner_reduce():
         x_scale=x_scale,
         y_scale=y_scale,
         rounding=RoundingPolicy.ROUND_HALF_UP,
-        min_shift=0,
-        tile_shared_shift=True,
     )
     expected_nchw = expected_nhwc.permute(get_inverse_transpose(exported_perm)).contiguous()
-    # Sanity check that S3 NCHW InnerKeep really differs on pixel (0, 1).
-    wrong_nchw = _ref_lpnorm_quant(
+    expected_direct_nchw = _ref_lpnorm_quant(
         x,
         p=1,
         axis=1,
@@ -1605,10 +1622,8 @@ def test_lpnorm_after_conv2d_matches_exported_nhwc_inner_reduce():
         x_scale=x_scale,
         y_scale=y_scale,
         rounding=RoundingPolicy.ROUND_HALF_UP,
-        min_shift=0,
-        tile_shared_shift=True,
     )
-    assert torch.equal(wrong_nchw[0, :, 0, 1], torch.zeros(4))
+    assert torch.equal(expected_direct_nchw, expected_nchw)
     assert torch.equal(expected_nchw[0, :, 0, 1], torch.full((4,), 4.0 * y_scale))
 
     # 1) Full TorchExecutor path (calibration / eval / export_test_values=True).
@@ -1617,11 +1632,11 @@ def test_lpnorm_after_conv2d_matches_exported_nhwc_inner_reduce():
     assert torch.equal(got_exec, expected_nchw)
     assert torch.equal(got_exec.permute(exported_perm), expected_nhwc)
 
-    # 2) Direct op forward without TorchBackendContext (uses infer_var_export_perm).
+    # 2) Direct op forward without TorchBackendContext.
     got_direct = LpNormalization_forward(lp_qop, [x])
     assert torch.equal(got_direct, expected_nchw)
 
-    # 3) STE backward still preserves NHWC emulated forward and smooth F.normalize grad.
+    # 3) STE backward still preserves emulated forward and smooth F.normalize grad.
     x_grad = x.clone().requires_grad_(True)
     y_ste = LpNormalization_forward(lp_qop, [x_grad])
     assert torch.equal(y_ste.detach(), expected_nchw)
@@ -1634,7 +1649,7 @@ def test_lpnorm_after_conv2d_matches_exported_nhwc_inner_reduce():
 @pytest.mark.parametrize('axis', [0, 1, 2, 3])
 @pytest.mark.parametrize('p', [1, 2])
 def test_lpnorm_after_conv2d_all_axes_match_exported_nhwc_kernel(axis, p):
-    """Verify every axis (including axis=3 -> NHWC InnerKeep dev_axis=2) matches exported layout."""
+    """Verify every axis matches the exported NHWC layout reference (0-LSB)."""
     x_scale = 1.0
     y_scale = 2.0**-7
     gen = torch.Generator().manual_seed(777 + axis * 10 + p)
@@ -1662,8 +1677,6 @@ def test_lpnorm_after_conv2d_all_axes_match_exported_nhwc_kernel(axis, p):
         x_scale=x_scale,
         y_scale=y_scale,
         rounding=RoundingPolicy.ROUND_HALF_EVEN,
-        min_shift=0,
-        tile_shared_shift=False,
     )
     expected_nchw = expected_nhwc.permute(get_inverse_transpose(exported_perm)).contiguous()
 
@@ -1702,8 +1715,6 @@ def test_lpnorm_after_conv1d_all_axes_match_exported_nwc_kernel(axis):
         x_scale=x_scale,
         y_scale=y_scale,
         rounding=RoundingPolicy.ROUND_HALF_UP,
-        min_shift=8,
-        tile_shared_shift=True,
     )
     expected_ncw = expected_nwc.permute(get_inverse_transpose(exported_perm)).contiguous()
 
@@ -1713,122 +1724,9 @@ def test_lpnorm_after_conv1d_all_axes_match_exported_nwc_kernel(axis):
     assert torch.equal(LpNormalization_forward(lp_qop, [x]), expected_ncw)
 
 
-def test_infer_export_perms_matches_reset_graph_layout_across_patterns():
-    """Verify read-only perm inference matches reset_graph_layout on Passive/Add/Concat/Slice/Reduce/Reshape."""
-    # Graph:
-    #   x (1,4,3,5) -> Conv -> Relu -> Add(skip=x) -> Concat(conv_out, x)
-    #                                              -> Slice(const axes=[2]) -> Lp1
-    #                                              -> Slice(no axes) -> Lp2
-    #                                              -> ReduceSum(axes=[2], keepdims=0) -> Lp3
-    #                                              -> Reshape(1,4,3,5) -> Lp4
-    graph = BaseGraph(name='layout_parity', built_from=NetworkFramework.ONNX)
-    x = _create_var(graph, 'x', [1, 4, 3, 5])
-    w = graph.create_variable(name='w', value=torch.ones(4, 4, 1, 1), is_parameter=True)
-    conv_out = _create_var(graph, 'conv_out', [1, 4, 3, 5])
-    relu_out = _create_var(graph, 'relu_out', [1, 4, 3, 5])
-    add_out = _create_var(graph, 'add_out', [1, 4, 3, 5])
-    cat_out = _create_var(graph, 'cat_out', [1, 8, 3, 5])
-    slice_const_out = _create_var(graph, 'slice_const_out', [1, 4, 2, 5])
-    slice_noaxes_out = _create_var(graph, 'slice_noaxes_out', [1, 4, 2, 5])
-    red_out = _create_var(graph, 'red_out', [1, 4, 5])
-    reshape_out = _create_var(graph, 'reshape_out', [1, 4, 3, 5])
-    graph.inputs['x'] = x
-
-    graph.create_operation(
-        op_type='Conv',
-        name='conv',
-        inputs=[x, w],
-        outputs=[conv_out],
-        attributes={'kernel_shape': [1, 1], 'strides': [1, 1], 'pads': [0, 0, 0, 0], 'dilations': [1, 1], 'group': 1},
-    )
-    graph.create_operation(op_type='Relu', name='relu', inputs=[conv_out], outputs=[relu_out])
-    graph.create_operation(op_type='Add', name='add', inputs=[relu_out, x], outputs=[add_out])
-    graph.create_operation(
-        op_type='Concat', name='concat', inputs=[conv_out, x], outputs=[cat_out], attributes={'axis': 1}
-    )
-
-    s_starts = graph.create_variable(name='s_starts', value=torch.tensor([0], dtype=torch.int64), is_parameter=True)
-    s_ends = graph.create_variable(name='s_ends', value=torch.tensor([2], dtype=torch.int64), is_parameter=True)
-    s_axes = graph.create_variable(name='s_axes', value=torch.tensor([2], dtype=torch.int64), is_parameter=True)
-    graph.create_operation(
-        op_type='Slice', name='slice_const', inputs=[add_out, s_starts, s_ends, s_axes], outputs=[slice_const_out]
-    )
-
-    s2_starts = graph.create_variable(
-        name='s2_starts', value=torch.tensor([0, 0, 0, 0], dtype=torch.int64), is_parameter=True
-    )
-    s2_ends = graph.create_variable(
-        name='s2_ends', value=torch.tensor([1, 4, 2, 5], dtype=torch.int64), is_parameter=True
-    )
-    graph.create_operation(
-        op_type='Slice', name='slice_noaxes', inputs=[add_out, s2_starts, s2_ends], outputs=[slice_noaxes_out]
-    )
-
-    red_axes = graph.create_variable(name='red_axes', value=torch.tensor([2], dtype=torch.int64), is_parameter=True)
-    graph.create_operation(
-        op_type='ReduceSum',
-        name='reduce',
-        inputs=[add_out, red_axes],
-        outputs=[red_out],
-        attributes={'keepdims': 0},
-    )
-
-    r_shape = graph.create_variable(
-        name='r_shape', value=torch.tensor([1, 4, 3, 5], dtype=torch.int64), is_parameter=True
-    )
-    graph.create_operation(op_type='Reshape', name='reshape', inputs=[add_out, r_shape], outputs=[reshape_out])
-
-    for name, v in (
-        ('cat_out', cat_out),
-        ('slice_const_out', slice_const_out),
-        ('slice_noaxes_out', slice_noaxes_out),
-        ('red_out', red_out),
-        ('reshape_out', reshape_out),
-    ):
-        graph.outputs[name] = v
-
-    # Confirm read-only: ExporterPatternInfo singleton stays untouched.
-    info = ExporterPatternInfo()
-    info.reset()
-    inferred = infer_graph_export_perms(graph)
-    assert info.var_permute == {}
-    assert s_axes.value.tolist() == [2]
-    assert red_axes.value.tolist() == [2]
-
-    # Run real reset_graph_layout on a copy and verify exact parity for every activation variable.
-    copy = graph.copy()
-    try:
-        reset_graph_layout(copy)
-        expected_vars = [
-            'x',
-            'conv_out',
-            'relu_out',
-            'add_out',
-            'cat_out',
-            'slice_const_out',
-            'slice_noaxes_out',
-            'red_out',
-            'reshape_out',
-        ]
-        for vname in expected_vars:
-            actual = info.get_var_permute(vname)
-            assert inferred[vname] == actual, (vname, inferred[vname], actual)
-            if vname != 'x':
-                assert infer_var_export_perm(graph.variables[vname]) == actual, vname
-    finally:
-        info.reset()
-
-    assert inferred['add_out'] == [0, 2, 3, 1]
-    assert inferred['cat_out'] == [0, 2, 3, 1]
-    assert inferred['slice_const_out'] == [0, 2, 3, 1]
-    assert inferred['slice_noaxes_out'] == [0, 1, 2, 3]
-    assert inferred['red_out'] == [0, 2, 1]
-    assert inferred['reshape_out'] == [0, 1, 2, 3]
-
-
 @pytest.mark.parametrize('conv_first', [True, False])
 def test_lpnorm_graph_input_fanout_matches_reset_graph_layout_order(conv_first):
-    """When graph input x fans out to Conv and LpNorm, TorchExecutor follows reset_graph_layout order."""
+    """When graph input x fans out to Conv and LpNorm, reset_graph_layout picks NHWC/NCHW while LpNorm stays layout-invariant."""
     x_scale = 1.0
     y_scale = 2.0**-4
     x = torch.zeros(1, 4, 3, 5, dtype=torch.float32)
@@ -1888,8 +1786,6 @@ def test_lpnorm_graph_input_fanout_matches_reset_graph_layout_order(conv_first):
         x_scale=x_scale,
         y_scale=y_scale,
         rounding=RoundingPolicy.ROUND_HALF_UP,
-        min_shift=0,
-        tile_shared_shift=True,
     )
     expected_nchw = expected_dev.permute(get_inverse_transpose(exported_perm)).contiguous()
 
@@ -1898,10 +1794,10 @@ def test_lpnorm_graph_input_fanout_matches_reset_graph_layout_order(conv_first):
     assert torch.equal(got_lp, expected_nchw)
     if conv_first:
         assert exported_perm == [0, 2, 3, 1] and exported_axis == 3
-        assert torch.equal(got_lp[0, :, 0, 1], torch.full((4,), 4.0 * y_scale))
     else:
         assert exported_perm == [0, 1, 2, 3] and exported_axis == 1
-        assert torch.equal(got_lp[0, :, 0, 1], torch.zeros(4))
+    # S3 LpNorm is layout-invariant: both NHWC and NCHW preserve pixel (0, 1) == 4 * y_scale.
+    assert torch.equal(got_lp[0, :, 0, 1], torch.full((4,), 4.0 * y_scale))
 
 
 @pytest.mark.parametrize(
@@ -2048,60 +1944,6 @@ def test_rmsnorm_internal_visibility_scale_routes_to_f32w_and_initial_stays_floa
     )
     op_init.input_quant_config[1].state = QuantizationStates.INITIAL
     assert _rmsnorm_quantization(op_init) is None
-
-
-def test_lpnorm_layout_infer_matches_export_with_constant_op_weight():
-    """O-03 regression: infer_graph_export_perms folds Constant ops like EspdlExporter.prepare_graph."""
-    graph = BaseGraph(name='constant_conv_lpnorm_fanout', built_from=NetworkFramework.ONNX)
-    xv = _create_var(graph, 'x', [1, 4, 3, 5])
-    w_var = _create_var(graph, 'conv_w', [4, 4, 1, 1])
-    conv_out = _create_var(graph, 'conv_out', [1, 4, 3, 5])
-    lp_out = _create_var(graph, 'lp_out', [1, 4, 3, 5])
-    graph.inputs['x'] = xv
-    graph.outputs['conv_out'] = conv_out
-    graph.outputs['lp_out'] = lp_out
-
-    # Weight comes from a Constant op placed before Conv, while LpNorm is created after Conv.
-    # Naive graph.topological_sort() visits LpNorm (0 upstream) before Conv (1 upstream: Constant);
-    # EspdlExporter folds Constant into a parameter first, so Conv runs before LpNorm and sets NHWC.
-    graph.create_operation(
-        op_type='Constant',
-        name='const_w',
-        platform=TargetPlatform.FP32,
-        inputs=[],
-        outputs=[w_var],
-        attributes={'value': torch.ones(4, 4, 1, 1)},
-    )
-    graph.create_operation(
-        op_type='Conv',
-        name='conv0',
-        platform=TargetPlatform.ESPDL_INT16,
-        inputs=[xv, w_var],
-        outputs=[conv_out],
-        attributes={'kernel_shape': [1, 1], 'strides': [1, 1], 'pads': [0, 0, 0, 0], 'dilations': [1, 1], 'group': 1},
-    )
-    graph.create_operation(
-        op_type='LpNormalization',
-        name='lpnorm',
-        platform=TargetPlatform.ESPDL_INT16,
-        inputs=[xv],
-        outputs=[lp_out],
-        attributes={'axis': 1, 'p': 1},
-    )
-
-    perms = infer_graph_export_perms(graph)
-
-    # Mirror EspdlExporter.prepare_graph's Constant removal before reset_graph_layout.
-    copy = graph.copy()
-    for cop in [op for op in copy.operations.values() if op.type == 'Constant']:
-        v = cop.outputs[0]
-        v._is_parameter = True
-        v.value = cop.attributes['value']
-        copy.remove_operation(cop, keep_coherence=True)
-    exported_perm, exported_axis = _actual_exported_layout(copy, 'lpnorm')
-
-    assert exported_perm == [0, 2, 3, 1] and exported_axis == 3
-    assert perms['x'] == exported_perm
 
 
 def test_rmsnorm_f32w_extreme_exponent_diff_saturates_to_flt_max():
